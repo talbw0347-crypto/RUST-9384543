@@ -1,0 +1,6 @@
+{
+  "name": "Deterministic Rust Studio",
+  "description": "100% offline, deterministic, rule-driven Rust project and UI scaffolding generator with conflict validation and Windows executable source export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
