@@ -1,0 +1,143 @@
+name: Build Windows EXE (Deterministic Rust Studio)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-ubuntu:
+    name: Fast Lint & Test (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Cargo check all targets
+        run: cargo check --all-targets
+
+      - name: Clippy strict check
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test --all-targets
+
+      - name: Build & smoke-test generated project (Ubuntu)
+        run: |
+          cargo build
+          cargo run -- --lang ar validate --spec example-blueprint.json
+          SMOKE_DIR="/tmp/drs_smoke_ubuntu"
+          rm -rf "$SMOKE_DIR"
+          cargo run -- --lang ar generate --spec example-blueprint.json --out "$SMOKE_DIR"
+          cargo check --manifest-path "$SMOKE_DIR/Cargo.toml" --all-targets --offline
+          cargo clippy --manifest-path "$SMOKE_DIR/Cargo.toml" --all-targets --offline -- -D warnings
+          cargo test --manifest-path "$SMOKE_DIR/Cargo.toml" --all-targets --offline
+          rm -rf "$SMOKE_DIR"
+
+  build-windows:
+    name: Build Standalone Windows .exe
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Cargo check all targets
+        run: cargo check --all-targets
+
+      - name: Clippy strict check
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit & integration tests
+        run: cargo test --all-targets
+
+      - name: Build release Windows executable
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Smoke-test generated project compilation & Clippy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exePath = "target/x86_64-pc-windows-msvc/release/deterministic-rust-studio.exe"
+          if (-not (Test-Path $exePath)) {
+            Write-Error "Expected binary not found at $exePath"
+            exit 1
+          }
+          & $exePath --lang ar --version
+          & $exePath --lang en --version
+          & $exePath --lang ar validate --spec example-blueprint.json
+
+          $smokeDir = Join-Path $env:RUNNER_TEMP "drs_smoke_project"
+          if (Test-Path $smokeDir) {
+            Remove-Item -Recurse -Force $smokeDir
+          }
+          & $exePath --lang ar generate --spec example-blueprint.json --out $smokeDir
+
+          Push-Location $smokeDir
+          try {
+            cargo check --all-targets --offline
+            cargo clippy --all-targets --offline -- -D warnings
+            cargo test --all-targets --offline
+          } finally {
+            Pop-Location
+          }
+
+      - name: Stage distribution bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exePath = "target/x86_64-pc-windows-msvc/release/deterministic-rust-studio.exe"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $exePath -Destination "dist/deterministic-rust-studio.exe"
+          Copy-Item "example-blueprint.json" -Destination "dist/example-blueprint.json"
+          Copy-Item "README.md" -Destination "dist/README.md"
+          Get-ChildItem dist
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deterministic-rust-studio-windows-x86_64
+          path: dist/
+          if-no-files-found: error
+
+      - name: Attach release assets on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/deterministic-rust-studio.exe
+            dist/example-blueprint.json
+            dist/README.md

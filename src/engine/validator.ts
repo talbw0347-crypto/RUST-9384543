@@ -1,6 +1,7 @@
 import {
   BlueprintSpec,
   ParsedFieldType,
+  StudioLang,
   ValidationIssue,
   ValidationReport,
   isNumericType,
@@ -72,7 +73,16 @@ function pushWarn(issues: ValidationIssue[], code: string, field: string, messag
   issues.push({ code, severity: 'warning', field, message });
 }
 
-function checkSecretString(value: string, field: string, issues: ValidationIssue[]): void {
+function tMsg(lang: StudioLang, en: string, ar: string): string {
+  return lang === 'ar' ? ar : en;
+}
+
+function checkSecretString(
+  value: string,
+  field: string,
+  lang: StudioLang,
+  issues: ValidationIssue[],
+): void {
   const lower = value.toLowerCase();
   for (const marker of SECRET_MARKERS) {
     if (lower.includes(marker)) {
@@ -80,55 +90,70 @@ function checkSecretString(value: string, field: string, issues: ValidationIssue
         issues,
         'E007',
         field,
-        `potential hardcoded secret marker '${marker}' rejected by forbid_hardcoded_secrets`,
+        tMsg(
+          lang,
+          `potential hardcoded secret marker '${marker}' rejected by forbid_hardcoded_secrets`,
+          `تم رفض مؤشر سرّي مضمّن محتمل '${marker}' بموجب قاعدة forbid_hardcoded_secrets`,
+        ),
       );
     }
   }
 }
 
-export function validateSeedPathSafety(rawRel: string): string | null {
+export function validateSeedPathSafety(rawRel: string, lang: StudioLang = 'en'): string | null {
   const trimmed = rawRel.trim();
   if (!trimmed) {
-    return 'empty seed path';
+    return tMsg(lang, 'empty seed path', 'مسار البذرة (seed path) فارغ');
   }
-  if (
-    trimmed.startsWith('/') ||
-    trimmed.startsWith('\\') ||
-    /^[a-zA-Z]:/.test(trimmed)
-  ) {
-    return `unsafe seed path '${rawRel}': absolute or drive-prefixed paths are forbidden`;
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/.test(trimmed)) {
+    return tMsg(
+      lang,
+      `unsafe seed path '${rawRel}': absolute or drive-prefixed paths are forbidden`,
+      `مسار بذرة غير آمن '${rawRel}': المسارات المطلقة أو المحتوية على حرف القرص ممنوعة`,
+    );
   }
   const segments = trimmed.split(/[\\/]/);
   for (const seg of segments) {
     if (seg === '..') {
-      return `unsafe seed path '${rawRel}': parent directory traversal ('..') is forbidden`;
+      return tMsg(
+        lang,
+        `unsafe seed path '${rawRel}': parent directory traversal ('..') is forbidden`,
+        `مسار بذرة غير آمن '${rawRel}': اجتياز المجلد الأب ('..') ممنوع أمنياً`,
+      );
     }
   }
   return null;
 }
 
-export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
+export function validateBlueprint(
+  spec: BlueprintSpec,
+  lang: StudioLang = spec.project.language ?? 'en',
+): ValidationReport {
   const issues: ValidationIssue[] = [];
 
-  // Project checks
   if (!isValidSnakeIdent(spec.project.name) || spec.project.name.length > 64) {
     pushErr(
       issues,
       'E001',
       'project.name',
-      `'${spec.project.name}' must be a non-keyword snake_case Rust crate identifier (1..=64 chars, [a-z0-9_])`,
+      tMsg(
+        lang,
+        `'${spec.project.name}' must be a non-keyword snake_case Rust crate identifier (1..=64 chars, [a-z0-9_])`,
+        `الاسم '${spec.project.name}' يجب أن يكون معرّف crate صالحاً بصيغة snake_case وليس كلمة محجوزة في Rust (1..=64 محرفاً)`,
+      ),
     );
   }
 
-  if (
-    !spec.project.version.trim() ||
-    !/^[a-zA-Z0-9.\-+]+$/.test(spec.project.version)
-  ) {
+  if (!spec.project.version.trim() || !/^[a-zA-Z0-9.\-+]+$/.test(spec.project.version)) {
     pushErr(
       issues,
       'E002',
       'project.version',
-      'project version must be a non-empty ASCII semver string',
+      tMsg(
+        lang,
+        'project version must be a non-empty ASCII semver string',
+        'إصدار المشروع يجب أن يكون نص semver ASCII غير فارغ',
+      ),
     );
   }
 
@@ -137,11 +162,14 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
       issues,
       'W001',
       'project.archetype',
-      'web_service with offline_only=true will bind/dispatch purely locally without external network crates',
+      tMsg(
+        lang,
+        'web_service with offline_only=true will bind/dispatch purely locally without external network crates',
+        'النمط web_service مع offline_only=true سيعمل محلياً بالكامل بدون حزم شبكة خارجية',
+      ),
     );
   }
 
-  // Red-line rules
   const rules = spec.red_line_rules;
   if (
     !Number.isFinite(rules.max_input_bytes) ||
@@ -152,7 +180,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
       issues,
       'E003',
       'red_line_rules.max_input_bytes',
-      'max_input_bytes must be between 1 and 104,857,600 (100 MiB)',
+      tMsg(
+        lang,
+        'max_input_bytes must be between 1 and 104,857,600 (100 MiB)',
+        'قيمة max_input_bytes يجب أن تكون بين 1 و 104,857,600 بايت (100 ميجابايت)',
+      ),
     );
   }
 
@@ -165,7 +197,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
       issues,
       'E004',
       'red_line_rules.max_depth_or_items',
-      'max_depth_or_items must be between 1 and 1,000,000',
+      tMsg(
+        lang,
+        'max_depth_or_items must be between 1 and 1,000,000',
+        'قيمة max_depth_or_items يجب أن تكون بين 1 و 1,000,000',
+      ),
     );
   }
 
@@ -180,7 +216,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
         issues,
         'E005',
         'red_line_rules.allowed_dependencies',
-        `dependency conflict: '${dep}' appears in both allowed_dependencies and forbidden_dependencies`,
+        tMsg(
+          lang,
+          `dependency conflict: '${dep}' appears in both allowed_dependencies and forbidden_dependencies`,
+          `تعارض اعتماديات: الحزمة '${dep}' موجودة في القائمة المسموحة والممنوعة معاً`,
+        ),
       );
     }
     if (spec.project.offline_only && NETWORK_CRATES.has(dep)) {
@@ -188,31 +228,34 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
         issues,
         'E006',
         'red_line_rules.allowed_dependencies',
-        `offline_only conflict: network crate '${dep}' cannot be allowed when project.offline_only=true`,
+        tMsg(
+          lang,
+          `offline_only conflict: network crate '${dep}' cannot be allowed when project.offline_only=true`,
+          `تعارض وضع الأوفلاين: لا يمكن السماح بحزمة الشبكة '${dep}' عندما يكون offline_only=true`,
+        ),
       );
     }
   }
 
   if (rules.forbid_hardcoded_secrets) {
-    checkSecretString(spec.project.name, 'project.name', issues);
+    checkSecretString(spec.project.name, 'project.name', lang, issues);
     spec.entities.forEach((ent, idx) => {
-      checkSecretString(ent.description, `entities[${idx}].description`, issues);
+      checkSecretString(ent.description, `entities[${idx}].description`, lang, issues);
       ent.fields.forEach((f, fidx) => {
-        checkSecretString(f.name, `entities[${idx}].fields[${fidx}].name`, issues);
+        checkSecretString(f.name, `entities[${idx}].fields[${fidx}].name`, lang, issues);
       });
     });
     spec.operations.forEach((op, idx) => {
-      checkSecretString(op.description, `operations[${idx}].description`, issues);
+      checkSecretString(op.description, `operations[${idx}].description`, lang, issues);
       op.preconditions.forEach((p, pidx) => {
-        checkSecretString(p, `operations[${idx}].preconditions[${pidx}]`, issues);
+        checkSecretString(p, `operations[${idx}].preconditions[${pidx}]`, lang, issues);
       });
       op.postconditions.forEach((p, pidx) => {
-        checkSecretString(p, `operations[${idx}].postconditions[${pidx}]`, issues);
+        checkSecretString(p, `operations[${idx}].postconditions[${pidx}]`, lang, issues);
       });
     });
   }
 
-  // Seed path safety checks
   const allSeeds = [
     ...spec.seed_sources.rust_files.map((p, i) => ({ field: `seed_sources.rust_files[${i}]`, p })),
     ...spec.seed_sources.schema_files.map((p, i) => ({
@@ -225,19 +268,22 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
     })),
   ];
   for (const item of allSeeds) {
-    const err = validateSeedPathSafety(item.p);
+    const err = validateSeedPathSafety(item.p, lang);
     if (err) {
       pushErr(issues, 'E038', item.field, err);
     }
   }
 
-  // Entities
   if (spec.entities.length > rules.max_depth_or_items) {
     pushErr(
       issues,
       'E008',
       'entities',
-      `entity count (${spec.entities.length}) exceeds red_line_rules.max_depth_or_items (${rules.max_depth_or_items})`,
+      tMsg(
+        lang,
+        `entity count (${spec.entities.length}) exceeds red_line_rules.max_depth_or_items (${rules.max_depth_or_items})`,
+        `عدد الكيانات (${spec.entities.length}) يتجاوز الحد الأقصى المسموح (${rules.max_depth_or_items})`,
+      ),
     );
   }
 
@@ -249,11 +295,24 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
         issues,
         'E009',
         `${entPath}.name`,
-        `entity name '${entity.name}' must be a valid non-keyword PascalCase Rust identifier`,
+        tMsg(
+          lang,
+          `entity name '${entity.name}' must be a valid non-keyword PascalCase Rust identifier`,
+          `اسم الكيان '${entity.name}' يجب أن يكون معرّف Rust صالحاً بصيغة PascalCase`,
+        ),
       );
     }
     if (seenEntities.has(entity.name)) {
-      pushErr(issues, 'E010', `${entPath}.name`, `duplicate entity name '${entity.name}'`);
+      pushErr(
+        issues,
+        'E010',
+        `${entPath}.name`,
+        tMsg(
+          lang,
+          `duplicate entity name '${entity.name}'`,
+          `اسم الكيان مكرر: '${entity.name}'`,
+        ),
+      );
     }
     seenEntities.add(entity.name);
 
@@ -263,7 +322,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
           issues,
           'E011',
           `${entPath}.fields`,
-          'field count exceeds red_line_rules.max_depth_or_items',
+          tMsg(
+            lang,
+            'field count exceeds red_line_rules.max_depth_or_items',
+            'عدد الحقول يتجاوز الحد الأقصى المسموح max_depth_or_items',
+          ),
         );
       }
       const seenFields = new Set<string>();
@@ -274,7 +337,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
             issues,
             'E012',
             `${fPath}.name`,
-            `field name '${field.name}' must be a valid non-keyword snake_case Rust identifier`,
+            tMsg(
+              lang,
+              `field name '${field.name}' must be a valid non-keyword snake_case Rust identifier`,
+              `اسم الحقل '${field.name}' يجب أن يكون بصيغة snake_case صالحة وليس كلمة محجوزة`,
+            ),
           );
         }
         if (seenFields.has(field.name)) {
@@ -282,7 +349,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
             issues,
             'E013',
             `${fPath}.name`,
-            `duplicate field name '${field.name}' in entity '${entity.name}'`,
+            tMsg(
+              lang,
+              `duplicate field name '${field.name}' in entity '${entity.name}'`,
+              `حقل مكرر '${field.name}' داخل الكيان '${entity.name}'`,
+            ),
           );
         }
         seenFields.add(field.name);
@@ -305,7 +376,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
             issues,
             'E014',
             `${fPath}.constraints`,
-            `invalid length bounds: min_len (${c.min_len}) > max_len (${c.max_len})`,
+            tMsg(
+              lang,
+              `invalid length bounds: min_len (${c.min_len}) > max_len (${c.max_len})`,
+              `حدود الطول غير صالحة: min_len (${c.min_len}) أكبر من max_len (${c.max_len})`,
+            ),
           );
         }
         if (c.range_min !== null && !Number.isFinite(c.range_min)) {
@@ -313,7 +388,7 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
             issues,
             'E015',
             `${fPath}.constraints.range_min`,
-            'range_min must be a finite number',
+            tMsg(lang, 'range_min must be a finite number', 'قيمة range_min يجب أن تكون رقماً منتهياً'),
           );
         }
         if (c.range_max !== null && !Number.isFinite(c.range_max)) {
@@ -321,19 +396,19 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
             issues,
             'E015',
             `${fPath}.constraints.range_max`,
-            'range_max must be a finite number',
+            tMsg(lang, 'range_max must be a finite number', 'قيمة range_max يجب أن تكون رقماً منتهياً'),
           );
         }
-        if (
-          c.range_min !== null &&
-          c.range_max !== null &&
-          c.range_min > c.range_max
-        ) {
+        if (c.range_min !== null && c.range_max !== null && c.range_min > c.range_max) {
           pushErr(
             issues,
             'E016',
             `${fPath}.constraints`,
-            `invalid numeric bounds: range_min (${c.range_min}) > range_max (${c.range_max})`,
+            tMsg(
+              lang,
+              `invalid numeric bounds: range_min (${c.range_min}) > range_max (${c.range_max})`,
+              `نطاق رقمي غير صالح: range_min (${c.range_min}) أكبر من range_max (${c.range_max})`,
+            ),
           );
         }
 
@@ -343,7 +418,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
               issues,
               'E017',
               `${fPath}.constraints`,
-              `numeric range constraint applied to non-numeric field '${field.name}' (${field.field_type})`,
+              tMsg(
+                lang,
+                `numeric range constraint applied to non-numeric field '${field.name}' (${field.field_type})`,
+                `تم تطبيق قيد نطاق رقمي على حقل غير رقمي '${field.name}' (${field.field_type})`,
+              ),
             );
           }
           if (
@@ -355,7 +434,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
               issues,
               'E018',
               `${fPath}.constraints`,
-              `length/non_empty constraint applied to unsupported field '${field.name}' (${field.field_type})`,
+              tMsg(
+                lang,
+                `length/non_empty constraint applied to unsupported field '${field.name}' (${field.field_type})`,
+                `تم تطبيق قيد الطول/عدم الفراغ على نوع حقل غير مدعوم '${field.name}' (${field.field_type})`,
+              ),
             );
           }
         }
@@ -366,7 +449,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
           issues,
           'E019',
           `${entPath}.variants`,
-          `enum entity '${entity.name}' must declare at least one variant`,
+          tMsg(
+            lang,
+            `enum entity '${entity.name}' must declare at least one variant`,
+            `الكيان التعدادي '${entity.name}' يجب أن يحتوي على خيار (variant) واحد على الأقل`,
+          ),
         );
       }
       const seenVariants = new Set<string>();
@@ -376,7 +463,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
             issues,
             'E020',
             `${entPath}.variants[${vidx}]`,
-            `enum variant '${variant}' must be a valid non-keyword PascalCase identifier`,
+            tMsg(
+              lang,
+              `enum variant '${variant}' must be a valid non-keyword PascalCase identifier`,
+              `خيار التعداد '${variant}' يجب أن يكون بصيغة PascalCase صالحة`,
+            ),
           );
         }
         if (seenVariants.has(variant)) {
@@ -384,7 +475,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
             issues,
             'E021',
             `${entPath}.variants[${vidx}]`,
-            `duplicate enum variant '${variant}' in '${entity.name}'`,
+            tMsg(
+              lang,
+              `duplicate enum variant '${variant}' in '${entity.name}'`,
+              `خيار تعداد مكرر '${variant}' في '${entity.name}'`,
+            ),
           );
         }
         seenVariants.add(variant);
@@ -392,13 +487,16 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
     }
   });
 
-  // Operations
   if (spec.operations.length > rules.max_depth_or_items) {
     pushErr(
       issues,
       'E022',
       'operations',
-      'operation count exceeds red_line_rules.max_depth_or_items',
+      tMsg(
+        lang,
+        'operation count exceeds red_line_rules.max_depth_or_items',
+        'عدد العمليات يتجاوز الحد الأقصى المسموح max_depth_or_items',
+      ),
     );
   }
 
@@ -410,11 +508,20 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
         issues,
         'E023',
         `${opPath}.name`,
-        `operation name '${op.name}' must be a valid non-keyword snake_case identifier`,
+        tMsg(
+          lang,
+          `operation name '${op.name}' must be a valid non-keyword snake_case identifier`,
+          `اسم العملية '${op.name}' يجب أن يكون بصيغة snake_case صالحة`,
+        ),
       );
     }
     if (seenOps.has(op.name)) {
-      pushErr(issues, 'E024', `${opPath}.name`, `duplicate operation name '${op.name}'`);
+      pushErr(
+        issues,
+        'E024',
+        `${opPath}.name`,
+        tMsg(lang, `duplicate operation name '${op.name}'`, `اسم العملية مكرر: '${op.name}'`),
+      );
     }
     seenOps.add(op.name);
 
@@ -423,12 +530,21 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
         issues,
         'E025',
         `${opPath}.error_variant`,
-        `error_variant '${op.error_variant}' must be a valid non-keyword PascalCase identifier`,
+        tMsg(
+          lang,
+          `error_variant '${op.error_variant}' must be a valid non-keyword PascalCase identifier`,
+          `متغير الخطأ '${op.error_variant}' يجب أن يكون بصيغة PascalCase صالحة`,
+        ),
       );
     }
 
     if (!op.output_type.trim()) {
-      pushErr(issues, 'E026', `${opPath}.output_type`, 'output_type must not be empty');
+      pushErr(
+        issues,
+        'E026',
+        `${opPath}.output_type`,
+        tMsg(lang, 'output_type must not be empty', 'نوع المخرج output_type يجب ألا يكون فارغاً'),
+      );
     }
 
     if (op.input_entity && !seenEntities.has(op.input_entity)) {
@@ -436,7 +552,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
         issues,
         'E027',
         `${opPath}.input_entity`,
-        `referenced input_entity '${op.input_entity}' does not exist in entities`,
+        tMsg(
+          lang,
+          `referenced input_entity '${op.input_entity}' does not exist in entities`,
+          `الكيان المرجعي '${op.input_entity}' غير موجود في قائمة الكيانات`,
+        ),
       );
     }
 
@@ -447,7 +567,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
           issues,
           'E028',
           `${opPath}.params[${pidx}].name`,
-          `param name '${param.name}' must be a valid non-keyword snake_case identifier`,
+          tMsg(
+            lang,
+            `param name '${param.name}' must be a valid non-keyword snake_case identifier`,
+            `اسم المعامل '${param.name}' يجب أن يكون بصيغة snake_case صالحة`,
+          ),
         );
       }
       if (seenParams.has(param.name)) {
@@ -455,7 +579,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
           issues,
           'E029',
           `${opPath}.params[${pidx}].name`,
-          `duplicate param '${param.name}' in operation '${op.name}'`,
+          tMsg(
+            lang,
+            `duplicate param '${param.name}' in operation '${op.name}'`,
+            `معامل مكرر '${param.name}' في العملية '${op.name}'`,
+          ),
         );
       }
       seenParams.add(param.name);
@@ -473,18 +601,67 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
     });
   });
 
-  // UI layout
   if (spec.ui_layout_spec) {
     const ui = spec.ui_layout_spec;
     if (!ui.title.trim()) {
-      pushErr(issues, 'E030', 'ui_layout_spec.title', 'UI title must not be empty');
+      pushErr(
+        issues,
+        'E030',
+        'ui_layout_spec.title',
+        tMsg(lang, 'UI title must not be empty', 'عنوان الواجهة ui_layout_spec.title يجب ألا يكون فارغاً'),
+      );
     }
     if (ui.canvas_width <= 0 || ui.canvas_height <= 0) {
       pushErr(
         issues,
         'E031',
         'ui_layout_spec.canvas',
-        'canvas_width and canvas_height must be > 0',
+        tMsg(
+          lang,
+          'canvas_width and canvas_height must be > 0',
+          'عرض وارتفاع اللوحة canvas_width و canvas_height يجب أن يكونا أكبر من 0',
+        ),
+      );
+    }
+    const themeMode = ui.theme_mode ?? 'dark';
+    if (!['light', 'dark', 'high_contrast'].includes(themeMode)) {
+      pushErr(
+        issues,
+        'E041',
+        'ui_layout_spec.theme_mode',
+        tMsg(
+          lang,
+          `invalid theme_mode '${themeMode}' (supported: light, dark, high_contrast)`,
+          `نمط الألوان theme_mode غير صالح '${themeMode}' (المدعوم: light, dark, high_contrast)`,
+        ),
+      );
+    }
+    const direction = ui.direction ?? 'auto';
+    if (!['auto', 'rtl', 'ltr'].includes(direction)) {
+      pushErr(
+        issues,
+        'E042',
+        'ui_layout_spec.direction',
+        tMsg(
+          lang,
+          `invalid direction '${direction}' (supported: auto, rtl, ltr)`,
+          `اتجاه الواجهة direction غير صالح '${direction}' (المدعوم: auto, rtl, ltr)`,
+        ),
+      );
+    }
+    const layoutPreset = ui.layout_preset ?? 'sidebar_dashboard';
+    if (
+      !['form_table', 'sidebar_dashboard', 'split_workspace', 'card_grid'].includes(layoutPreset)
+    ) {
+      pushErr(
+        issues,
+        'E043',
+        'ui_layout_spec.layout_preset',
+        tMsg(
+          lang,
+          `invalid layout_preset '${layoutPreset}' (supported: form_table, sidebar_dashboard, split_workspace, card_grid)`,
+          `تخطيط الواجهة layout_preset غير صالح '${layoutPreset}' (المدعوم: form_table, sidebar_dashboard, split_workspace, card_grid)`,
+        ),
       );
     }
     const paletteTokens: Array<[string, string]> = [
@@ -493,6 +670,7 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
       ['background', ui.palette.background],
       ['surface', ui.palette.surface],
       ['text', ui.palette.text],
+      ['border', ui.palette.border ?? '#334155'],
     ];
     for (const [tokenName, hex] of paletteTokens) {
       if (!isValidHexColor(hex)) {
@@ -500,7 +678,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
           issues,
           'E032',
           `ui_layout_spec.palette.${tokenName}`,
-          `color '${hex}' must be a valid #RRGGBB hex string`,
+          tMsg(
+            lang,
+            `color '${hex}' must be a valid #RRGGBB hex string`,
+            `اللون '${hex}' يجب أن يكون بصيغة ست عشرية صالحة #RRGGBB`,
+          ),
         );
       }
     }
@@ -513,31 +695,49 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
           issues,
           'E033',
           `${rPath}.id`,
-          `region id '${region.id}' must be non-empty ASCII [a-zA-Z0-9_-]`,
+          tMsg(
+            lang,
+            `region id '${region.id}' must be non-empty ASCII [a-zA-Z0-9_-]`,
+            `معرّف المنطقة '${region.id}' يجب أن يكون نص ASCII غير فارغ [a-zA-Z0-9_-]`,
+          ),
         );
       }
       if (seenRegions.has(region.id)) {
-        pushErr(issues, 'E034', `${rPath}.id`, `duplicate UI region id '${region.id}'`);
+        pushErr(
+          issues,
+          'E034',
+          `${rPath}.id`,
+          tMsg(lang, `duplicate UI region id '${region.id}'`, `معرّف منطقة مكرر: '${region.id}'`),
+        );
       }
       seenRegions.add(region.id);
       if (region.width <= 0 || region.height <= 0) {
-        pushErr(issues, 'E035', rPath, `region '${region.id}' width and height must be > 0`);
+        pushErr(
+          issues,
+          'E035',
+          rPath,
+          tMsg(
+            lang,
+            `region '${region.id}' width and height must be > 0`,
+            `عرض وارتفاع المنطقة '${region.id}' يجب أن يكونا أكبر من 0`,
+          ),
+        );
       }
-      if (
-        region.x + region.width > ui.canvas_width ||
-        region.y + region.height > ui.canvas_height
-      ) {
+      if (region.x + region.width > ui.canvas_width || region.y + region.height > ui.canvas_height) {
         pushErr(
           issues,
           'E036',
           rPath,
-          `region '${region.id}' (${region.width}x${region.height} at ${region.x},${region.y}) exceeds canvas bounds ${ui.canvas_width}x${ui.canvas_height}`,
+          tMsg(
+            lang,
+            `region '${region.id}' (${region.width}x${region.height} at ${region.x},${region.y}) exceeds canvas bounds ${ui.canvas_width}x${ui.canvas_height}`,
+            `المنطقة '${region.id}' (${region.width}x${region.height} عند ${region.x},${region.y}) تتجاوز حدود اللوحة ${ui.canvas_width}x${ui.canvas_height}`,
+          ),
         );
       }
     });
   }
 
-  // File protection prefixes
   const fp = spec.file_protection;
   if (
     !fp.generated_start_prefix.trim() ||
@@ -549,7 +749,11 @@ export function validateBlueprint(spec: BlueprintSpec): ValidationReport {
       issues,
       'E037',
       'file_protection',
-      'file protection marker prefixes must not be empty',
+      tMsg(
+        lang,
+        'file protection marker prefixes must not be empty',
+        'بادئات علامات حماية الملفات يجب ألا تكون فارغة',
+      ),
     );
   }
 

@@ -4,6 +4,7 @@ import {
   FieldSpec,
   LayoutRegion,
   UiLayoutSpec,
+  containsArabicText,
   parseFieldType,
   toRustType,
 } from './types';
@@ -93,11 +94,24 @@ function splitTopLevelCommas(body: string): string[] {
   const parts: string[] = [];
   let angleDepth = 0;
   let parenDepth = 0;
+  let inStr = false;
+  let escaped = false;
   let start = 0;
 
   for (let i = 0; i < body.length; i += 1) {
     const ch = body[i];
-    if (ch === '<') angleDepth += 1;
+    if (inStr) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '<') angleDepth += 1;
     else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1);
     else if (ch === '(') parenDepth += 1;
     else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
@@ -144,13 +158,15 @@ export function extractEntitiesFromRust(source: string, maxItems: number): Entit
 
   while (i < cleaned.length) {
     const slice = cleaned.slice(i);
+    const prevChar = i > 0 ? cleaned[i - 1] : ' ';
+    const prevIsIdent = /[a-zA-Z0-9_]/.test(prevChar);
     let isStruct: boolean | null = null;
     let nameStartOffset = 0;
 
-    if (slice.startsWith('struct') && /^\s/.test(slice.slice(6))) {
+    if (!prevIsIdent && slice.startsWith('struct') && /^\s/.test(slice.slice(6))) {
       isStruct = true;
       nameStartOffset = 6 + (slice.slice(6).length - slice.slice(6).trimStart().length);
-    } else if (slice.startsWith('enum') && /^\s/.test(slice.slice(4))) {
+    } else if (!prevIsIdent && slice.startsWith('enum') && /^\s/.test(slice.slice(4))) {
       isStruct = false;
       nameStartOffset = 4 + (slice.slice(4).length - slice.slice(4).trimStart().length);
     }
@@ -375,6 +391,7 @@ function derivePaletteFromSamples(samples: RgbTriplet[]): ColorPalette {
       background: '#0F172A',
       surface: '#1E293B',
       text: '#F8FAFC',
+      border: '#334155',
     };
   }
 
@@ -416,6 +433,7 @@ function derivePaletteFromSamples(samples: RgbTriplet[]): ColorPalette {
     background: formatHex(darkest),
     surface: formatHex(avg),
     text: formatHex(brightest),
+    border: formatHex(secondary),
   };
 }
 
@@ -554,8 +572,13 @@ export function extractLayoutFromImageBytes(
     },
   ];
 
+  const finalTitle = title || 'Derived Studio Layout';
   return {
-    title: title || 'Derived Studio Layout',
+    enabled: true,
+    title: finalTitle,
+    theme_mode: 'dark',
+    direction: containsArabicText(finalTitle) ? 'rtl' : 'auto',
+    layout_preset: 'sidebar_dashboard',
     palette,
     canvas_width: canvasWidth,
     canvas_height: canvasHeight,

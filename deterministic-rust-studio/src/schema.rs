@@ -1,0 +1,638 @@
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::error::StudioError;
+use crate::i18n::Lang;
+
+const MAX_BLUEPRINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TYPE_NESTING_DEPTH: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlueprintSpec {
+    pub project: ProjectSpec,
+    #[serde(default)]
+    pub red_line_rules: RedLineRules,
+    #[serde(default)]
+    pub entities: Vec<EntitySpec>,
+    #[serde(default)]
+    pub operations: Vec<OperationSpec>,
+    #[serde(default)]
+    pub seed_sources: SeedSourcesSpec,
+    #[serde(default)]
+    pub ui_layout_spec: Option<UiLayoutSpec>,
+    #[serde(default)]
+    pub file_protection: FileProtectionSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSpec {
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    pub archetype: Archetype,
+    pub architecture_style: ArchitectureStyle,
+    #[serde(default = "default_true")]
+    pub offline_only: bool,
+    #[serde(default)]
+    pub language: Lang,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Archetype {
+    CliTool,
+    WebService,
+    SimulationCore,
+}
+
+impl fmt::Display for Archetype {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CliTool => f.write_str("cli_tool"),
+            Self::WebService => f.write_str("web_service"),
+            Self::SimulationCore => f.write_str("simulation_core"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchitectureStyle {
+    Modular,
+    MonolithicClean,
+}
+
+impl fmt::Display for ArchitectureStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Modular => f.write_str("modular"),
+            Self::MonolithicClean => f.write_str("monolithic_clean"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedLineRules {
+    #[serde(default = "default_true")]
+    pub forbid_unsafe: bool,
+    #[serde(default = "default_true")]
+    pub forbid_unwrap_in_app_logic: bool,
+    #[serde(default = "default_max_input_bytes")]
+    pub max_input_bytes: u64,
+    #[serde(default = "default_max_depth_or_items")]
+    pub max_depth_or_items: usize,
+    #[serde(default)]
+    pub allowed_dependencies: Vec<String>,
+    #[serde(default)]
+    pub forbidden_dependencies: Vec<String>,
+    #[serde(default = "default_true")]
+    pub sanitize_inputs: bool,
+    #[serde(default = "default_true")]
+    pub forbid_hardcoded_secrets: bool,
+}
+
+impl Default for RedLineRules {
+    fn default() -> Self {
+        Self {
+            forbid_unsafe: true,
+            forbid_unwrap_in_app_logic: true,
+            max_input_bytes: default_max_input_bytes(),
+            max_depth_or_items: default_max_depth_or_items(),
+            allowed_dependencies: Vec::new(),
+            forbidden_dependencies: vec![
+                "reqwest".to_string(),
+                "hyper".to_string(),
+                "ureq".to_string(),
+                "curl".to_string(),
+            ],
+            sanitize_inputs: true,
+            forbid_hardcoded_secrets: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    #[default]
+    Struct,
+    Enum,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntitySpec {
+    pub name: String,
+    #[serde(default)]
+    pub kind: EntityKind,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub fields: Vec<FieldSpec>,
+    #[serde(default)]
+    pub variants: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldSpec {
+    pub name: String,
+    pub field_type: FieldType,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default)]
+    pub constraints: FieldConstraints,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct FieldConstraints {
+    #[serde(default)]
+    pub min_len: Option<usize>,
+    #[serde(default)]
+    pub max_len: Option<usize>,
+    #[serde(default)]
+    pub non_empty: bool,
+    #[serde(default)]
+    pub range_min: Option<f64>,
+    #[serde(default)]
+    pub range_max: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldType {
+    String,
+    U64,
+    I64,
+    F64,
+    Bool,
+    Option(Box<FieldType>),
+    Vec(Box<FieldType>),
+}
+
+impl FieldType {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        Self::parse_depth(raw.trim(), 0)
+    }
+
+    fn parse_depth(raw: &str, depth: usize) -> Result<Self, String> {
+        if depth > MAX_TYPE_NESTING_DEPTH {
+            return Err("field type nesting exceeds maximum depth of 8".to_string());
+        }
+        let s = raw.trim();
+        match s {
+            "String" | "string" | "str" | "&str" => Ok(Self::String),
+            "u64" | "U64" | "u32" | "u16" | "u8" | "usize" => Ok(Self::U64),
+            "i64" | "I64" | "i32" | "i16" | "i8" | "isize" => Ok(Self::I64),
+            "f64" | "F64" | "f32" => Ok(Self::F64),
+            "bool" | "Bool" => Ok(Self::Bool),
+            _ => {
+                if let Some(inner) = strip_generic(s, "Option") {
+                    let parsed = Self::parse_depth(inner, depth + 1)?;
+                    Ok(Self::Option(Box::new(parsed)))
+                } else if let Some(inner) = strip_generic(s, "Vec") {
+                    let parsed = Self::parse_depth(inner, depth + 1)?;
+                    Ok(Self::Vec(Box::new(parsed)))
+                } else {
+                    Err(format!(
+                        "unsupported field type '{s}' (supported: String, u64, i64, f64, bool, Option<T>, Vec<T>)"
+                    ))
+                }
+            }
+        }
+    }
+
+    pub fn to_rust_type(&self) -> String {
+        match self {
+            Self::String => "String".to_string(),
+            Self::U64 => "u64".to_string(),
+            Self::I64 => "i64".to_string(),
+            Self::F64 => "f64".to_string(),
+            Self::Bool => "bool".to_string(),
+            Self::Option(inner) => format!("Option<{}>", inner.to_rust_type()),
+            Self::Vec(inner) => format!("Vec<{}>", inner.to_rust_type()),
+        }
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        match self {
+            Self::U64 | Self::I64 | Self::F64 => true,
+            Self::Option(inner) | Self::Vec(inner) => inner.is_numeric(),
+            Self::String | Self::Bool => false,
+        }
+    }
+
+    pub fn is_string_like(&self) -> bool {
+        match self {
+            Self::String => true,
+            Self::Option(inner) | Self::Vec(inner) => inner.is_string_like(),
+            Self::U64 | Self::I64 | Self::F64 | Self::Bool => false,
+        }
+    }
+
+    pub fn is_vec(&self) -> bool {
+        matches!(self, Self::Vec(_))
+    }
+
+    pub fn is_option(&self) -> bool {
+        matches!(self, Self::Option(_))
+    }
+}
+
+impl fmt::Display for FieldType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_rust_type())
+    }
+}
+
+impl Serialize for FieldType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_rust_type())
+    }
+}
+
+impl<'de> Deserialize<'de> for FieldType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+fn strip_generic<'a>(raw: &'a str, wrapper: &str) -> Option<&'a str> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix(wrapper)?.trim_start();
+    let inner = rest.strip_prefix('<')?.strip_suffix('>')?;
+    Some(inner.trim())
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OperationSpec {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub input_entity: Option<String>,
+    #[serde(default)]
+    pub params: Vec<ParamSpec>,
+    pub output_type: String,
+    pub error_variant: String,
+    #[serde(default)]
+    pub preconditions: Vec<String>,
+    #[serde(default)]
+    pub postconditions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamSpec {
+    pub name: String,
+    pub param_type: FieldType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SeedSourcesSpec {
+    #[serde(default)]
+    pub rust_files: Vec<String>,
+    #[serde(default)]
+    pub schema_files: Vec<String>,
+    #[serde(default)]
+    pub raw_image_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiLayoutSpec {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub title: String,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_direction")]
+    pub direction: String,
+    #[serde(default = "default_layout_preset")]
+    pub layout_preset: String,
+    pub palette: ColorPalette,
+    #[serde(default = "default_canvas_width")]
+    pub canvas_width: u32,
+    #[serde(default = "default_canvas_height")]
+    pub canvas_height: u32,
+    #[serde(default)]
+    pub regions: Vec<LayoutRegion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColorPalette {
+    pub primary: String,
+    pub secondary: String,
+    pub background: String,
+    pub surface: String,
+    pub text: String,
+    #[serde(default = "default_border_color")]
+    pub border: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutRegion {
+    pub id: String,
+    pub role: String,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileProtectionSpec {
+    #[serde(default = "default_true")]
+    pub preserve_user_blocks: bool,
+    #[serde(default = "default_generated_start")]
+    pub generated_start_prefix: String,
+    #[serde(default = "default_generated_end")]
+    pub generated_end_prefix: String,
+    #[serde(default = "default_user_start")]
+    pub user_start_prefix: String,
+    #[serde(default = "default_user_end")]
+    pub user_end_prefix: String,
+}
+
+impl Default for FileProtectionSpec {
+    fn default() -> Self {
+        Self {
+            preserve_user_blocks: true,
+            generated_start_prefix: default_generated_start(),
+            generated_end_prefix: default_generated_end(),
+            user_start_prefix: default_user_start(),
+            user_end_prefix: default_user_end(),
+        }
+    }
+}
+
+impl BlueprintSpec {
+    pub fn template() -> Self {
+        Self::template_for_lang(Lang::En)
+    }
+
+    pub fn template_for_lang(language: Lang) -> Self {
+        let is_ar = language == Lang::Ar;
+        Self {
+            project: ProjectSpec {
+                name: "offline_ledger_cli".to_string(),
+                version: default_version(),
+                archetype: Archetype::CliTool,
+                architecture_style: ArchitectureStyle::Modular,
+                offline_only: true,
+                language,
+            },
+            red_line_rules: RedLineRules::default(),
+            entities: vec![
+                EntitySpec {
+                    name: "LedgerEntry".to_string(),
+                    kind: EntityKind::Struct,
+                    description: if is_ar {
+                        "سجل مالي أو تدقيقي محلي يتم التحقق منه بدون اتصال".to_string()
+                    } else {
+                        "Validated offline financial or audit record".to_string()
+                    },
+                    fields: vec![
+                        FieldSpec {
+                            name: "entry_id".to_string(),
+                            field_type: FieldType::String,
+                            required: true,
+                            constraints: FieldConstraints {
+                                min_len: Some(3),
+                                max_len: Some(64),
+                                non_empty: true,
+                                range_min: None,
+                                range_max: None,
+                            },
+                        },
+                        FieldSpec {
+                            name: "amount_cents".to_string(),
+                            field_type: FieldType::I64,
+                            required: true,
+                            constraints: FieldConstraints {
+                                min_len: None,
+                                max_len: None,
+                                non_empty: false,
+                                range_min: Some(0.0),
+                                range_max: Some(1_000_000_000.0),
+                            },
+                        },
+                        FieldSpec {
+                            name: "tags".to_string(),
+                            field_type: FieldType::Vec(Box::new(FieldType::String)),
+                            required: false,
+                            constraints: FieldConstraints::default(),
+                        },
+                    ],
+                    variants: Vec::new(),
+                },
+                EntitySpec {
+                    name: "EntryStatus".to_string(),
+                    kind: EntityKind::Enum,
+                    description: if is_ar {
+                        "حالة دورة حياة السجل الحتمية".to_string()
+                    } else {
+                        "Deterministic entry lifecycle state".to_string()
+                    },
+                    fields: Vec::new(),
+                    variants: vec![
+                        "Pending".to_string(),
+                        "Verified".to_string(),
+                        "Archived".to_string(),
+                    ],
+                },
+            ],
+            operations: vec![OperationSpec {
+                name: "record_entry".to_string(),
+                description: if is_ar {
+                    "التحقق من السجل وتوحيده محلياً بدون إنترنت".to_string()
+                } else {
+                    "Validate and normalize a ledger entry offline".to_string()
+                },
+                input_entity: Some("LedgerEntry".to_string()),
+                params: vec![ParamSpec {
+                    name: "operator_id".to_string(),
+                    param_type: FieldType::String,
+                }],
+                output_type: "String".to_string(),
+                error_variant: "LedgerValidation".to_string(),
+                preconditions: vec![
+                    "entry.entry_id is non-empty and within 3..=64 bytes".to_string(),
+                    "operator_id is sanitized".to_string(),
+                ],
+                postconditions: vec!["returns normalized entry_id string".to_string()],
+            }],
+            seed_sources: SeedSourcesSpec::default(),
+            ui_layout_spec: Some(UiLayoutSpec {
+                enabled: true,
+                title: if is_ar {
+                    "استوديو السجل المحلي".to_string()
+                } else {
+                    "Offline Ledger Studio".to_string()
+                },
+                theme_mode: default_theme_mode(),
+                direction: default_direction(),
+                layout_preset: default_layout_preset(),
+                palette: ColorPalette {
+                    primary: "#1D4ED8".to_string(),
+                    secondary: "#0F766E".to_string(),
+                    background: "#0F172A".to_string(),
+                    surface: "#1E293B".to_string(),
+                    text: "#F8FAFC".to_string(),
+                    border: default_border_color(),
+                },
+                canvas_width: 1280,
+                canvas_height: 800,
+                regions: vec![
+                    LayoutRegion {
+                        id: "top_bar".to_string(),
+                        role: "header".to_string(),
+                        x: 0,
+                        y: 0,
+                        width: 1280,
+                        height: 64,
+                    },
+                    LayoutRegion {
+                        id: "nav_rail".to_string(),
+                        role: "sidebar".to_string(),
+                        x: 0,
+                        y: 64,
+                        width: 280,
+                        height: 672,
+                    },
+                    LayoutRegion {
+                        id: "workspace".to_string(),
+                        role: "main".to_string(),
+                        x: 280,
+                        y: 64,
+                        width: 1000,
+                        height: 672,
+                    },
+                    LayoutRegion {
+                        id: "status_bar".to_string(),
+                        role: "footer".to_string(),
+                        x: 0,
+                        y: 736,
+                        width: 1280,
+                        height: 64,
+                    },
+                ],
+            }),
+            file_protection: FileProtectionSpec::default(),
+        }
+    }
+}
+
+pub fn load_blueprint_from_file(path: &Path) -> Result<BlueprintSpec, StudioError> {
+    let meta = fs::metadata(path).map_err(|source| StudioError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.len() > MAX_BLUEPRINT_FILE_BYTES {
+        return Err(StudioError::PathSafety(format!(
+            "blueprint file '{}' exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_BLUEPRINT_FILE_BYTES
+        )));
+    }
+    let content = fs::read_to_string(path).map_err(|source| StudioError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "toml" {
+        toml::from_str::<BlueprintSpec>(&content).map_err(|source| StudioError::TomlParse {
+            path: path.to_path_buf(),
+            source,
+        })
+    } else {
+        serde_json::from_str::<BlueprintSpec>(&content).map_err(|source| StudioError::JsonParse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+pub fn save_blueprint_to_file(spec: &BlueprintSpec, path: &Path) -> Result<(), StudioError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|source| StudioError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let encoded = if ext == "toml" {
+        toml::to_string_pretty(spec).map_err(|e| StudioError::Serialize(e.to_string()))?
+    } else {
+        serde_json::to_string_pretty(spec).map_err(|e| StudioError::Serialize(e.to_string()))?
+    };
+    fs::write(path, encoded).map_err(|source| StudioError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_version() -> String {
+    "0.1.0".to_string()
+}
+
+fn default_max_input_bytes() -> u64 {
+    1_048_576
+}
+
+fn default_max_depth_or_items() -> usize {
+    10_000
+}
+
+fn default_canvas_width() -> u32 {
+    1280
+}
+
+fn default_canvas_height() -> u32 {
+    800
+}
+
+fn default_theme_mode() -> String {
+    "dark".to_string()
+}
+
+fn default_direction() -> String {
+    "auto".to_string()
+}
+
+fn default_layout_preset() -> String {
+    "sidebar_dashboard".to_string()
+}
+
+fn default_border_color() -> String {
+    "#334155".to_string()
+}
+
+fn default_generated_start() -> String {
+    "// [GENERATED-START:".to_string()
+}
+
+fn default_generated_end() -> String {
+    "// [GENERATED-END:".to_string()
+}
+
+fn default_user_start() -> String {
+    "// [USER-CODE-START:".to_string()
+}
+
+fn default_user_end() -> String {
+    "// [USER-CODE-END:".to_string()
+}

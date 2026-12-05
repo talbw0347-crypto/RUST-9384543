@@ -1,0 +1,657 @@
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use deterministic_rust_studio::error::StudioError;
+use deterministic_rust_studio::generator::{generate_project, generate_project_with_lang};
+use deterministic_rust_studio::i18n::Lang;
+use deterministic_rust_studio::prompt_parser::parse_prompt_to_blueprint;
+use deterministic_rust_studio::schema::{
+    load_blueprint_from_file, save_blueprint_to_file, Archetype, ArchitectureStyle, BlueprintSpec,
+    EntityKind, EntitySpec, FieldConstraints, FieldSpec, FieldType, LayoutRegion,
+};
+use deterministic_rust_studio::seed_parser::{
+    extract_entities_from_rust_str, extract_entities_from_schema_str,
+    extract_layout_from_image_bytes, hydrate_blueprint_with_seeds,
+};
+use deterministic_rust_studio::validator::{validate_blueprint, validate_blueprint_with_lang};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Result<Self, Box<dyn Error>> {
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "drs_test_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn valid_template_blueprint_generates_and_compiles_offline() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("valid_gen")?;
+    let mut spec = BlueprintSpec::template();
+    spec.project.name = "offline_sample_app".to_string();
+
+    let report = validate_blueprint(&spec)?;
+    assert!(report.warnings().is_empty());
+
+    let summary = generate_project(&spec, temp.path())?;
+    assert!(temp.path().join("Cargo.toml").is_file());
+    assert!(temp.path().join("src/lib.rs").is_file());
+    assert!(temp.path().join("src/main.rs").is_file());
+    assert!(temp.path().join("src/error.rs").is_file());
+    assert!(temp.path().join("src/config.rs").is_file());
+    assert!(temp.path().join("src/models.rs").is_file());
+    assert!(temp.path().join("src/operations.rs").is_file());
+    assert!(temp.path().join("ui/layout.css").is_file());
+    assert!(temp.path().join("ui/index.html").is_file());
+    assert!(temp.path().join("ui/app.js").is_file());
+    assert_eq!(summary.files_written.len(), 10);
+
+    let output = Command::new("cargo")
+        .arg("check")
+        .arg("--offline")
+        .arg("--manifest-path")
+        .arg(temp.path().join("Cargo.toml"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "generated project failed cargo check:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn monolithic_clean_style_omits_lib_and_compiles() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("mono_gen")?;
+    let mut spec = BlueprintSpec::template();
+    spec.project.name = "mono_offline_app".to_string();
+    spec.project.architecture_style = ArchitectureStyle::MonolithicClean;
+
+    let summary = generate_project(&spec, temp.path())?;
+    assert!(!temp.path().join("src/lib.rs").exists());
+    assert!(temp.path().join("src/main.rs").is_file());
+    assert!(temp.path().join("ui/app.js").is_file());
+    assert_eq!(summary.files_written.len(), 9);
+
+    let output = Command::new("cargo")
+        .arg("check")
+        .arg("--offline")
+        .arg("--manifest-path")
+        .arg(temp.path().join("Cargo.toml"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "monolithic generated project failed cargo check:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn validator_rejects_conflicts_and_invalid_bounds() {
+    let mut spec = BlueprintSpec::template();
+    spec.red_line_rules.allowed_dependencies = vec!["reqwest".to_string()];
+    spec.red_line_rules.forbidden_dependencies = vec!["reqwest".to_string()];
+    let err = validate_blueprint(&spec);
+    assert!(matches!(err, Err(StudioError::ValidationFailed(_))));
+
+    let mut bad_name = BlueprintSpec::template();
+    bad_name.project.name = "unsafe".to_string();
+    assert!(matches!(
+        validate_blueprint(&bad_name),
+        Err(StudioError::ValidationFailed(_))
+    ));
+
+    let mut bad_bounds = BlueprintSpec::template();
+    bad_bounds.entities.push(EntitySpec {
+        name: "BoundCheck".to_string(),
+        kind: EntityKind::Struct,
+        description: String::new(),
+        fields: vec![FieldSpec {
+            name: "score".to_string(),
+            field_type: FieldType::I64,
+            required: true,
+            constraints: FieldConstraints {
+                range_min: Some(100.0),
+                range_max: Some(10.0),
+                ..FieldConstraints::default()
+            },
+        }],
+        variants: Vec::new(),
+    });
+    assert!(matches!(
+        validate_blueprint(&bad_bounds),
+        Err(StudioError::ValidationFailed(_))
+    ));
+
+    let mut bad_ui = BlueprintSpec::template();
+    if let Some(ref mut ui) = bad_ui.ui_layout_spec {
+        ui.regions.push(LayoutRegion {
+            id: "overflow".to_string(),
+            role: "panel".to_string(),
+            x: 1000,
+            y: 100,
+            width: 500,
+            height: 200,
+        });
+    }
+    assert!(matches!(
+        validate_blueprint(&bad_ui),
+        Err(StudioError::ValidationFailed(_))
+    ));
+
+    let mut secret_spec = BlueprintSpec::template();
+    secret_spec.entities[0].description = "token sk_live_123456789".to_string();
+    assert!(matches!(
+        validate_blueprint(&secret_spec),
+        Err(StudioError::ValidationFailed(_))
+    ));
+}
+
+#[test]
+fn arabic_localization_and_rtl_ui_generation() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("arabic_rtl")?;
+    let mut bad_spec = BlueprintSpec::template_for_lang(Lang::Ar);
+    bad_spec.project.name = "unsafe".to_string();
+
+    let Err(err) = validate_blueprint_with_lang(&bad_spec, Lang::Ar) else {
+        return Err("expected Arabic validation error".into());
+    };
+    let ar_msg = err.localized(Lang::Ar);
+    assert!(ar_msg.contains("خطأ") && ar_msg.contains("E001"));
+
+    let valid_ar = BlueprintSpec::template_for_lang(Lang::Ar);
+    generate_project_with_lang(&valid_ar, temp.path(), Lang::Ar)?;
+    let html = fs::read_to_string(temp.path().join("ui/index.html"))?;
+    let css = fs::read_to_string(temp.path().join("ui/layout.css"))?;
+    assert!(html.contains("<html lang=\"ar\" dir=\"rtl\""));
+    assert!(css.contains("direction: rtl;"));
+    assert!(css.contains("text-align: right;"));
+
+    Ok(())
+}
+
+#[test]
+fn regeneration_preserves_user_code_blocks_and_updates_generated() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("regen_preserve")?;
+    let mut spec = BlueprintSpec::template();
+
+    generate_project(&spec, temp.path())?;
+
+    let ops_path = temp.path().join("src/operations.rs");
+    let original_ops = fs::read_to_string(&ops_path)?;
+    let custom_ops = original_ops.replace(
+        "    Ok(String::new())",
+        "    let custom = format!(\"verified:{}\", input.entry_id);\n    Ok(custom)",
+    );
+    fs::write(&ops_path, custom_ops)?;
+
+    spec.entities[0].fields.push(FieldSpec {
+        name: "notes".to_string(),
+        field_type: FieldType::Option(Box::new(FieldType::String)),
+        required: false,
+        constraints: FieldConstraints::default(),
+    });
+
+    let summary = generate_project(&spec, temp.path())?;
+    assert!(summary.preserved_blocks >= 1);
+
+    let updated_models = fs::read_to_string(temp.path().join("src/models.rs"))?;
+    assert!(updated_models.contains("pub notes: Option<String>,"));
+
+    let updated_ops = fs::read_to_string(&ops_path)?;
+    assert!(updated_ops.contains("let custom = format!(\"verified:{}\", input.entry_id);"));
+
+    Ok(())
+}
+
+#[test]
+fn seed_extraction_rust_schema_and_ppm_image_are_deterministic_with_utf8(
+) -> Result<(), Box<dyn Error>> {
+    let rust_src = r#"
+        // تعليق عربي مع نص محاكاة struct Fake { a: u64 }
+        // اختبار كلمة my_struct لا يجب مطابقتها ككيان
+        #[derive(Debug)]
+        pub struct DeviceSensor {
+            pub sensor_id: String,
+            pub reading_mv: i64,
+            pub labels: Vec<String>,
+        }
+
+        pub enum SensorMode {
+            Active,
+            Standby,
+        }
+    "#;
+    let rust_entities = extract_entities_from_rust_str(rust_src, 100)?;
+    assert_eq!(rust_entities.len(), 2);
+    assert_eq!(rust_entities[0].name, "DeviceSensor");
+    assert_eq!(rust_entities[0].fields.len(), 3);
+    assert_eq!(rust_entities[1].name, "SensorMode");
+    assert_eq!(rust_entities[1].variants, vec!["Active", "Standby"]);
+
+    let kv_schema = "
+        # مخطط عربي تجريبي
+        [AuditTicket]
+        ticket_id: String
+        priority: u64
+    ";
+    let schema_entities = extract_entities_from_schema_str(kv_schema, 100)?;
+    assert_eq!(schema_entities.len(), 1);
+    assert_eq!(schema_entities[0].name, "AuditTicket");
+    assert_eq!(schema_entities[0].fields.len(), 2);
+
+    let mut ppm = b"P6\n640 480\n255\n".to_vec();
+    ppm.extend_from_slice(&[10, 15, 25]);
+    ppm.extend_from_slice(&[245, 248, 252]);
+    ppm.extend_from_slice(&[20, 100, 240]);
+    let ui = extract_layout_from_image_bytes(&ppm, "واجهة مستخرجة من PPM", 100)?;
+    assert_eq!(ui.canvas_width, 640);
+    assert_eq!(ui.canvas_height, 480);
+    assert_eq!(ui.palette.background, "#0A0F19");
+    assert_eq!(ui.palette.text, "#F5F8FC");
+    assert_eq!(ui.palette.primary, "#1464F0");
+    assert_eq!(ui.regions.len(), 4);
+
+    Ok(())
+}
+
+#[test]
+fn seed_hydration_blocks_path_traversal_and_oversized_files() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("seed_safety")?;
+    let seed_file = temp.path().join("seed.rs");
+    fs::write(&seed_file, "pub struct SeedEntity { pub id: u64 }")?;
+
+    let mut spec = BlueprintSpec::template();
+    spec.seed_sources.rust_files = vec!["seed.rs".to_string()];
+    let report = hydrate_blueprint_with_seeds(&mut spec, temp.path())?;
+    assert_eq!(report.entities_added, 1);
+
+    let mut bad_path_spec = BlueprintSpec::template();
+    bad_path_spec.seed_sources.rust_files = vec!["../outside.rs".to_string()];
+    assert!(matches!(
+        validate_blueprint_with_lang(&bad_path_spec, Lang::Ar),
+        Err(StudioError::ValidationFailed(_))
+    ));
+    assert!(matches!(
+        hydrate_blueprint_with_seeds(&mut bad_path_spec, temp.path()),
+        Err(StudioError::PathSafety(_))
+    ));
+
+    let mut tiny_limit_spec = BlueprintSpec::template();
+    tiny_limit_spec.red_line_rules.max_input_bytes = 8;
+    tiny_limit_spec.seed_sources.rust_files = vec!["seed.rs".to_string()];
+    assert!(matches!(
+        hydrate_blueprint_with_seeds(&mut tiny_limit_spec, temp.path()),
+        Err(StudioError::PathSafety(_))
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn blueprint_json_toml_roundtrip_and_deterministic_output() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("determinism")?;
+    let spec = BlueprintSpec::template();
+
+    let json_path = temp.path().join("spec.json");
+    let toml_path = temp.path().join("spec.toml");
+    save_blueprint_to_file(&spec, &json_path)?;
+    save_blueprint_to_file(&spec, &toml_path)?;
+
+    let loaded_json = load_blueprint_from_file(&json_path)?;
+    let loaded_toml = load_blueprint_from_file(&toml_path)?;
+    assert_eq!(loaded_json, loaded_toml);
+
+    let out_a = temp.path().join("out_a");
+    let out_b = temp.path().join("out_b");
+    generate_project(&loaded_json, &out_a)?;
+    generate_project(&loaded_toml, &out_b)?;
+
+    let files = [
+        "Cargo.toml",
+        "src/lib.rs",
+        "src/main.rs",
+        "src/error.rs",
+        "src/config.rs",
+        "src/models.rs",
+        "src/operations.rs",
+        "ui/layout.css",
+        "ui/index.html",
+        "ui/app.js",
+    ];
+    for rel in files {
+        let a = fs::read_to_string(out_a.join(rel))?;
+        let b = fs::read_to_string(out_b.join(rel))?;
+        assert_eq!(a, b, "non-deterministic output detected in {rel}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn prompt_parser_arabic_store_spec_validates_and_compiles_offline() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("arabic_prompt_store")?;
+    let prompt = "أريد نظام إدارة متجر فيه كيان منتج يشمل الاسم والسعر والكمية والحالة، وكيان عميل يشمل الاسم والهاتف، مع عمليات إضافة منتج وحذف منتج والبحث عن عميل";
+
+    let spec = parse_prompt_to_blueprint(prompt)?;
+    assert_eq!(spec.project.language, Lang::Ar);
+    assert!(spec.project.offline_only);
+    assert!(spec.red_line_rules.forbid_unsafe);
+    assert!(spec.red_line_rules.forbid_unwrap_in_app_logic);
+
+    let product = spec
+        .entities
+        .iter()
+        .find(|e| e.name == "Product")
+        .ok_or("missing extracted entity 'Product'")?;
+    let product_fields: Vec<(&str, FieldType)> = product
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.field_type.clone()))
+        .collect();
+    assert_eq!(
+        product_fields,
+        vec![
+            ("name", FieldType::String),
+            ("price", FieldType::F64),
+            ("quantity", FieldType::U64),
+            ("is_active", FieldType::Bool),
+        ]
+    );
+
+    let customer = spec
+        .entities
+        .iter()
+        .find(|e| e.name == "Customer")
+        .ok_or("missing extracted entity 'Customer'")?;
+    let customer_fields: Vec<(&str, FieldType)> = customer
+        .fields
+        .iter()
+        .map(|f| (f.name.as_str(), f.field_type.clone()))
+        .collect();
+    assert_eq!(
+        customer_fields,
+        vec![("name", FieldType::String), ("phone", FieldType::String)]
+    );
+
+    let op_names: Vec<&str> = spec.operations.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(
+        op_names,
+        vec!["create_product", "delete_product", "find_customer"]
+    );
+
+    let report = validate_blueprint(&spec)?;
+    assert!(report.warnings().is_empty());
+
+    generate_project(&spec, temp.path())?;
+    let manifest = temp.path().join("Cargo.toml");
+    assert!(manifest.is_file());
+
+    let check_out = Command::new("cargo")
+        .arg("check")
+        .arg("--offline")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .output()?;
+    assert!(
+        check_out.status.success(),
+        "prompt-generated project failed cargo check:\n{}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    let test_out = Command::new("cargo")
+        .arg("test")
+        .arg("--offline")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .output()?;
+    assert!(
+        test_out.status.success(),
+        "prompt-generated project failed cargo test:\n{}",
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn prompt_parser_determinism_english_simulation_ui_and_transliteration(
+) -> Result<(), Box<dyn Error>> {
+    let ar_prompt = "أريد نظام إدارة متجر فيه كيان منتج يشمل الاسم والسعر والكمية والحالة";
+    let first = parse_prompt_to_blueprint(ar_prompt)?;
+    let second = parse_prompt_to_blueprint(ar_prompt)?;
+    assert_eq!(first, second);
+
+    let sim_prompt = "نظام محاكاة فيزياء مع واجهة لوحة تحكم فيه كيان جسيم يشمل الاسم والوزن والسرعة";
+    let sim_spec = parse_prompt_to_blueprint(sim_prompt)?;
+    assert_eq!(sim_spec.project.archetype, Archetype::SimulationCore);
+    assert!(sim_spec.ui_layout_spec.as_ref().is_some_and(|u| u.enabled));
+
+    let en_prompt = "Build offline task manager with entity Task having title, optional notes, tags list, and completed status, plus create Task and validate Task";
+    let en_spec = parse_prompt_to_blueprint(en_prompt)?;
+    assert_eq!(en_spec.project.language, Lang::En);
+    let task = en_spec
+        .entities
+        .iter()
+        .find(|e| e.name == "Task")
+        .ok_or("missing Task entity")?;
+    assert!(task.fields.iter().any(|f| matches!(f.field_type, FieldType::Option(_))));
+    assert!(task.fields.iter().any(|f| matches!(f.field_type, FieldType::Vec(_))));
+    assert!(task.fields.iter().any(|f| f.field_type == FieldType::Bool));
+    validate_blueprint(&en_spec)?;
+
+    let translit_spec = parse_prompt_to_blueprint("كيان زمرد يشمل بريق وصلابة")?;
+    assert!(!translit_spec.entities.is_empty());
+    validate_blueprint(&translit_spec)?;
+
+    let fallback_spec = parse_prompt_to_blueprint("برنامج بسيط")?;
+    assert!(!fallback_spec.entities.is_empty());
+    assert!(!fallback_spec.operations.is_empty());
+    assert!(fallback_spec
+        .ui_layout_spec
+        .as_ref()
+        .is_some_and(|u| !u.enabled));
+    validate_blueprint(&fallback_spec)?;
+
+    Ok(())
+}
+
+#[test]
+fn ui_generation_emits_offline_html_css_js_with_rtl_palette_forms_and_ops(
+) -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("rich_ui_gen")?;
+    let mut spec = BlueprintSpec::template_for_lang(Lang::Ar);
+    if let Some(ref mut ui) = spec.ui_layout_spec {
+        ui.enabled = true;
+        ui.theme_mode = "high_contrast".to_string();
+        ui.direction = "rtl".to_string();
+        ui.layout_preset = "form_table".to_string();
+        ui.palette.border = "#FFFFFF".to_string();
+    }
+
+    let summary = generate_project_with_lang(&spec, temp.path(), Lang::Ar)?;
+    assert!(summary.files_written.iter().any(|p| p.ends_with("ui/app.js")));
+
+    let html = fs::read_to_string(temp.path().join("ui/index.html"))?;
+    let css = fs::read_to_string(temp.path().join("ui/layout.css"))?;
+    let js = fs::read_to_string(temp.path().join("ui/app.js"))?;
+
+    assert!(html.contains("<html lang=\"ar\" dir=\"rtl\" data-theme=\"high_contrast\" data-preset=\"form_table\">"));
+    assert!(html.contains("id=\"theme-toggle-btn\""));
+    assert!(html.contains("id=\"kpi-strip\""));
+    assert!(html.contains("id=\"export-json-btn\""));
+    assert!(html.contains("id=\"export-json-box\""));
+    assert!(html.contains("id=\"copy-export-btn\""));
+    assert!(html.contains("id=\"import-json-btn\""));
+    assert!(html.contains("id=\"reset-demo-btn\""));
+    assert!(html.contains("id=\"app-toast-undo\""));
+    assert!(html.contains("data-nav-target=\"entity:EntryStatus\""));
+    assert!(html.contains("data-panel=\"entity:EntryStatus\""));
+    assert!(html.contains("data-panel=\"overview\""));
+    assert!(html.contains("data-panel=\"operations\""));
+    assert!(html.contains("data-cancel-edit="));
+    assert!(html.contains("class=\"search-input\""));
+    assert!(html.contains("class=\"sort-col-btn\""));
+    assert!(html.contains("data-sort-field=\"entry_id\""));
+    assert!(html.contains("name=\"entry_id\""));
+    assert!(html.contains("minlength=\"3\""));
+    assert!(html.contains("maxlength=\"64\""));
+    assert!(html.contains("data-op=\"record_entry\""));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+    assert!(
+        !html.contains("(String)")
+            && !html.contains("(Vec<")
+            && !html.contains("تعداد Enum")
+            && !html.contains("العمليات الحتمية")
+            && !html.contains("لا توجد عناصر مطابقة")
+            && !html.contains("ملخص الأقسام والإحصائيات")
+            && !html.contains("preset:")
+    );
+
+    assert!(css.contains("--color-border: #FFFFFF;"));
+    assert!(css.contains("[dir=\"rtl\"]"));
+    assert!(css.contains(".preset-form_table"));
+    assert!(css.contains(".sort-col-btn"));
+    assert!(css.contains("@media (prefers-reduced-motion: reduce)"));
+
+    assert!(js.contains("const ENTITIES = {"));
+    assert!(js.contains("const ENUM_SEEDS = {"));
+    assert!(js.contains("buildSeedRecords"));
+    assert!(js.contains("sortRows"));
+    assert!(js.contains("applyOrderInventorySideEffects"));
+    assert!(js.contains("deleteRecordWithUndo"));
+    assert!(js.contains("record_entry"));
+    assert!(!js.contains("innerHTML"));
+    assert!(!js.contains("fetch(") && !js.contains("XMLHttpRequest"));
+
+    Ok(())
+}
+
+#[test]
+fn prompt_parser_extracts_arabic_ui_preset_theme_rtl_and_generates_ui(
+) -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("prompt_ui_auto")?;
+    let prompt = "أريد واجهة رسومية داكنة بنظام جدول فيها كيان منتج يشمل الاسم والسعر والكمية، وعمليات إضافة منتج وحذف منتج";
+    let spec = parse_prompt_to_blueprint(prompt)?;
+
+    let ui = spec
+        .ui_layout_spec
+        .as_ref()
+        .ok_or("expected ui_layout_spec to be initialized")?;
+    assert!(ui.enabled);
+    assert_eq!(ui.theme_mode, "dark");
+    assert_eq!(ui.layout_preset, "form_table");
+    assert_eq!(ui.direction, "rtl");
+
+    let product = spec
+        .entities
+        .iter()
+        .find(|e| e.name == "Product")
+        .ok_or("expected Product entity from Arabic UI prompt")?;
+    assert!(product.fields.iter().any(|f| f.name == "price"));
+
+    generate_project(&spec, temp.path())?;
+    let html = fs::read_to_string(temp.path().join("ui/index.html"))?;
+    assert!(html.contains("dir=\"rtl\""));
+    assert!(html.contains("data-preset=\"form_table\""));
+    assert!(html.contains("data-op=\"create_product\""));
+    assert!(html.contains("data-op=\"delete_product\""));
+
+    Ok(())
+}
+
+#[test]
+fn regeneration_preserves_user_ui_blocks_across_html_css_and_js() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("regen_ui_preserve")?;
+    let mut spec = BlueprintSpec::template();
+
+    generate_project(&spec, temp.path())?;
+
+    let html_path = temp.path().join("ui/index.html");
+    let css_path = temp.path().join("ui/layout.css");
+    let js_path = temp.path().join("ui/app.js");
+
+    let orig_html = fs::read_to_string(&html_path)?;
+    fs::write(
+        &html_path,
+        orig_html.replace(
+            "<!-- Add offline custom HTML markup here. -->",
+            "<div id=\"custom-offline-banner\">Custom UI Banner</div>",
+        ),
+    )?;
+
+    let orig_css = fs::read_to_string(&css_path)?;
+    fs::write(
+        &css_path,
+        orig_css.replace(
+            "/* Add deterministic custom CSS overrides here. */",
+            "#custom-offline-banner { border: 2px dashed var(--color-primary); }",
+        ),
+    )?;
+
+    let orig_js = fs::read_to_string(&js_path)?;
+    fs::write(
+        &js_path,
+        orig_js.replace(
+            "// Add custom offline UI handlers here.",
+            "var _customOfflineHook = 'preserved_ui_hook';",
+        ),
+    )?;
+
+    spec.operations.push(deterministic_rust_studio::schema::OperationSpec {
+        name: "verify_entry".to_string(),
+        description: "Verify entry integrity".to_string(),
+        input_entity: Some("LedgerEntry".to_string()),
+        params: Vec::new(),
+        output_type: "bool".to_string(),
+        error_variant: "Validation".to_string(),
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+    });
+
+    let summary = generate_project(&spec, temp.path())?;
+    assert!(summary.preserved_blocks >= 3);
+
+    let new_html = fs::read_to_string(&html_path)?;
+    let new_css = fs::read_to_string(&css_path)?;
+    let new_js = fs::read_to_string(&js_path)?;
+
+    assert!(new_html.contains("<div id=\"custom-offline-banner\">Custom UI Banner</div>"));
+    assert!(new_html.contains("data-op=\"verify_entry\""));
+    assert!(new_css.contains("#custom-offline-banner { border: 2px dashed var(--color-primary); }"));
+    assert!(new_js.contains("var _customOfflineHook = 'preserved_ui_hook';"));
+
+    Ok(())
+}

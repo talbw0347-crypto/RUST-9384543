@@ -10,6 +10,7 @@ import {
   BlueprintSpec,
   EntitySpec,
   GenerationResult,
+  StudioLang,
   UiLayoutSpec,
   createTemplateBlueprint,
 } from './engine/types';
@@ -18,21 +19,25 @@ import { validateBlueprint } from './engine/validator';
 type WorkspaceTab = 'blueprint' | 'seeds' | 'generated' | 'preview' | 'windows_exe';
 
 export default function App() {
-  const [spec, setSpec] = useState<BlueprintSpec>(() => createTemplateBlueprint());
+  const [spec, setSpec] = useState<BlueprintSpec>(() => createTemplateBlueprint('en'));
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('blueprint');
   const [existingWorkspaceFiles, setExistingWorkspaceFiles] = useState<Map<string, string>>(
     () => new Map(),
   );
   const [lastGeneration, setLastGeneration] = useState<GenerationResult>(() =>
-    generateProject(createTemplateBlueprint()),
+    generateProject(createTemplateBlueprint('en')),
   );
 
-  const liveReport = useMemo(() => validateBlueprint(spec), [spec]);
+  const lang: StudioLang = spec.project.language ?? 'en';
+  const isAr = lang === 'ar';
+
+  const liveReport = useMemo(() => validateBlueprint(spec, lang), [spec, lang]);
   const errorCount = liveReport.issues.filter((i) => i.severity === 'error').length;
   const warningCount = liveReport.issues.filter((i) => i.severity === 'warning').length;
 
   const runGenerate = (targetSpec: BlueprintSpec = spec, workspace = existingWorkspaceFiles) => {
-    const result = generateProject(targetSpec, workspace);
+    const activeLang = targetSpec.project.language ?? 'en';
+    const result = generateProject(targetSpec, workspace, activeLang);
     setLastGeneration(result);
     if (result.report.valid) {
       const nextMap = new Map<string, string>(workspace);
@@ -42,6 +47,15 @@ export default function App() {
       setExistingWorkspaceFiles(nextMap);
     }
     return result;
+  };
+
+  const handleLanguageSwitch = (nextLang: StudioLang) => {
+    const nextSpec: BlueprintSpec = {
+      ...spec,
+      project: { ...spec.project, language: nextLang },
+    };
+    setSpec(nextSpec);
+    runGenerate(nextSpec, existingWorkspaceFiles);
   };
 
   const handlePrimaryGenerate = () => {
@@ -79,19 +93,22 @@ export default function App() {
   };
 
   const loadSimulationPreset = () => {
-    const sim = createTemplateBlueprint();
+    const sim = createTemplateBlueprint(lang);
     sim.project = {
       name: 'orbital_sim_core',
       version: '0.1.0',
       archetype: 'simulation_core',
       architecture_style: 'monolithic_clean',
       offline_only: true,
+      language: lang,
     };
     sim.entities = [
       {
         name: 'BodyState',
         kind: 'struct',
-        description: 'Deterministic physics state frame',
+        description: isAr
+          ? 'إطار حالة فيزيائية حتمية'
+          : 'Deterministic physics state frame',
         fields: [
           {
             name: 'body_id',
@@ -124,7 +141,9 @@ export default function App() {
     sim.operations = [
       {
         name: 'advance_step',
-        description: 'Advance deterministic simulation frame by dt seconds',
+        description: isAr
+          ? 'تقديم خطوة المحاكاة الحتمية بمقدار dt ثانية'
+          : 'Advance deterministic simulation frame by dt seconds',
         input_entity: 'BodyState',
         params: [{ name: 'dt_seconds', param_type: 'f64' }],
         output_type: 'f64',
@@ -139,7 +158,7 @@ export default function App() {
   };
 
   const loadConflictDemo = () => {
-    const broken = createTemplateBlueprint();
+    const broken = createTemplateBlueprint(lang);
     broken.red_line_rules.allowed_dependencies = ['reqwest'];
     broken.red_line_rules.forbidden_dependencies = ['reqwest'];
     broken.entities[0].fields[1].constraints.range_min = 500;
@@ -148,13 +167,21 @@ export default function App() {
     setActiveTab('blueprint');
   };
 
-  const navItems: Array<{ id: WorkspaceTab; label: string }> = [
-    { id: 'blueprint', label: 'Blueprint' },
-    { id: 'seeds', label: 'Seeds' },
-    { id: 'generated', label: 'Generated' },
-    { id: 'preview', label: 'UI Preview' },
-    { id: 'windows_exe', label: 'Windows EXE' },
-  ];
+  const navItems: Array<{ id: WorkspaceTab; label: string }> = isAr
+    ? [
+        { id: 'blueprint', label: 'المخطط' },
+        { id: 'seeds', label: 'البذور' },
+        { id: 'generated', label: 'الكود المولّد' },
+        { id: 'preview', label: 'معاينة الواجهة' },
+        { id: 'windows_exe', label: 'ملف EXE' },
+      ]
+    : [
+        { id: 'blueprint', label: 'Blueprint' },
+        { id: 'seeds', label: 'Seeds' },
+        { id: 'generated', label: 'Generated' },
+        { id: 'preview', label: 'UI Preview' },
+        { id: 'windows_exe', label: 'Windows EXE' },
+      ];
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -197,7 +224,7 @@ export default function App() {
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
           >
             <Play className="h-3.5 w-3.5" />
-            Generate Project
+            {isAr ? 'توليد المشروع' : 'Generate Project'}
           </button>
         </div>
       </header>
@@ -217,29 +244,58 @@ export default function App() {
         ))}
       </div>
 
-      <div className="mx-auto flex max-w-[1440px] flex-col gap-6 px-6 py-6 lg:flex-row">
-        <aside className="w-full shrink-0 space-y-5 lg:w-[260px]">
+      <div
+        dir={isAr ? 'rtl' : 'ltr'}
+        className="mx-auto flex max-w-[1440px] flex-col gap-6 px-6 py-6 lg:flex-row"
+      >
+        <aside className="w-full shrink-0 space-y-5 lg:w-[270px]">
           <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-            <h1 className="text-sm font-semibold text-slate-900 truncate">
-              {spec.project.name || 'unnamed_crate'}
-            </h1>
+            <div className="flex items-center justify-between gap-2">
+              <h1 dir="ltr" className="text-sm font-semibold text-slate-900 truncate">
+                {spec.project.name || 'unnamed_crate'}
+              </h1>
+              <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px] font-semibold shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleLanguageSwitch('en')}
+                  className={`rounded px-2 py-0.5 transition-colors whitespace-nowrap ${
+                    lang === 'en' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  EN
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleLanguageSwitch('ar')}
+                  className={`rounded px-2 py-0.5 transition-colors whitespace-nowrap ${
+                    lang === 'ar' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  العربية
+                </button>
+              </div>
+            </div>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 tabular-nums">
-              <span>{spec.project.archetype}</span>
+              <span dir="ltr">{spec.project.archetype}</span>
               <span aria-hidden="true">·</span>
-              <span>{spec.project.architecture_style}</span>
+              <span dir="ltr">{spec.project.architecture_style}</span>
               <span aria-hidden="true">·</span>
-              <span>{spec.entities.length} entities</span>
+              <span>
+                {spec.entities.length} {isAr ? 'كيانات' : 'entities'}
+              </span>
               <span aria-hidden="true">·</span>
-              <span>{spec.operations.length} ops</span>
+              <span>
+                {spec.operations.length} {isAr ? 'عمليات' : 'ops'}
+              </span>
             </div>
           </section>
 
           <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-semibold text-slate-800">
-                Stage 2 Rule Validator
+                {isAr ? 'المرحلة 2: مدقق القواعد' : 'Stage 2 Rule Validator'}
               </h2>
-              <span className="text-xs font-mono tabular-nums text-slate-500">
+              <span dir="ltr" className="text-xs font-mono tabular-nums text-slate-500">
                 {errorCount}E / {warningCount}W
               </span>
             </div>
@@ -247,7 +303,11 @@ export default function App() {
             {liveReport.issues.length === 0 ? (
               <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs font-medium text-emerald-800">
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>All conflict & safety rules passed</span>
+                <span>
+                  {isAr
+                    ? 'تم اجتياز جميع قواعد الأمان والتعارض'
+                    : 'All conflict & safety rules passed'}
+                </span>
               </div>
             ) : (
               <div className="max-h-80 space-y-2 overflow-y-auto">
@@ -269,10 +329,11 @@ export default function App() {
                           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                         )}
                         <span>
-                          {issue.severity.toUpperCase()} {issue.code}
+                          {isAr ? (isErr ? 'خطأ' : 'تحذير') : issue.severity.toUpperCase()}{' '}
+                          {issue.code}
                         </span>
                       </div>
-                      <div className="mt-1 font-mono text-[11px] opacity-85 break-all">
+                      <div dir="ltr" className="mt-1 font-mono text-[11px] opacity-85 break-all">
                         {issue.field}
                       </div>
                       <p className="mt-1 leading-snug">{issue.message}</p>
@@ -284,32 +345,40 @@ export default function App() {
           </section>
 
           <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
-            <h2 className="text-xs font-semibold text-slate-800">Blueprints & Rule Tests</h2>
+            <h2 className="text-xs font-semibold text-slate-800">
+              {isAr ? 'قوالب واختبارات القواعد' : 'Blueprints & Rule Tests'}
+            </h2>
             <button
               type="button"
               onClick={() => {
-                const tpl = createTemplateBlueprint();
+                const tpl = createTemplateBlueprint(lang);
                 setSpec(tpl);
                 setExistingWorkspaceFiles(new Map());
                 runGenerate(tpl, new Map());
               }}
-              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className={`w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 ${
+                isAr ? 'text-right' : 'text-left'
+              }`}
             >
-              Reset to Inventory CLI Template
+              {isAr ? 'استعادة قالب المخزون الافتراضي' : 'Reset to Inventory CLI Template'}
             </button>
             <button
               type="button"
               onClick={loadSimulationPreset}
-              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className={`w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 ${
+                isAr ? 'text-right' : 'text-left'
+              }`}
             >
-              Load Simulation Core Preset
+              {isAr ? 'تحميل قالب نواة المحاكاة' : 'Load Simulation Core Preset'}
             </button>
             <button
               type="button"
               onClick={loadConflictDemo}
-              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-left text-xs font-medium text-red-700 hover:bg-red-50"
+              className={`w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-red-700 hover:bg-red-50 ${
+                isAr ? 'text-right' : 'text-left'
+              }`}
             >
-              Inject Rule Conflicts (Test Stage 2)
+              {isAr ? 'حقن تعارضات لاختبار المرحلة 2' : 'Inject Rule Conflicts (Test Stage 2)'}
             </button>
           </section>
         </aside>
@@ -328,6 +397,7 @@ export default function App() {
           {activeTab === 'generated' && (
             <GeneratedCodePanel
               crateName={spec.project.name}
+              lang={lang}
               files={lastGeneration.files}
               totalPreservedBlocks={lastGeneration.totalPreservedBlocks}
               report={lastGeneration.report}
@@ -337,9 +407,9 @@ export default function App() {
             />
           )}
           {activeTab === 'preview' && (
-            <UiLayoutPreviewPanel ui={spec.ui_layout_spec} />
+            <UiLayoutPreviewPanel spec={spec} lang={lang} />
           )}
-          {activeTab === 'windows_exe' && <WindowsExeBundlePanel />}
+          {activeTab === 'windows_exe' && <WindowsExeBundlePanel lang={lang} />}
         </main>
       </div>
     </div>

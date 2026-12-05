@@ -2,6 +2,7 @@ export type Archetype = 'cli_tool' | 'web_service' | 'simulation_core';
 export type ArchitectureStyle = 'modular' | 'monolithic_clean';
 export type EntityKind = 'struct' | 'enum';
 export type Severity = 'error' | 'warning';
+export type StudioLang = 'en' | 'ar';
 
 export interface ProjectSpec {
   name: string;
@@ -9,6 +10,7 @@ export interface ProjectSpec {
   archetype: Archetype;
   architecture_style: ArchitectureStyle;
   offline_only: boolean;
+  language: StudioLang;
 }
 
 export interface RedLineRules {
@@ -67,12 +69,17 @@ export interface SeedSourcesSpec {
   raw_image_files: string[];
 }
 
+export type UiThemeMode = 'light' | 'dark' | 'high_contrast';
+export type UiDirection = 'auto' | 'rtl' | 'ltr';
+export type UiLayoutPreset = 'form_table' | 'sidebar_dashboard' | 'split_workspace' | 'card_grid';
+
 export interface ColorPalette {
   primary: string;
   secondary: string;
   background: string;
   surface: string;
   text: string;
+  border: string;
 }
 
 export interface LayoutRegion {
@@ -85,7 +92,11 @@ export interface LayoutRegion {
 }
 
 export interface UiLayoutSpec {
+  enabled: boolean;
   title: string;
+  theme_mode: UiThemeMode | string;
+  direction: UiDirection | string;
+  layout_preset: UiLayoutPreset | string;
   palette: ColorPalette;
   canvas_width: number;
   canvas_height: number;
@@ -232,7 +243,24 @@ export function isStringLikeType(ft: ParsedFieldType): boolean {
   return false;
 }
 
-export function createTemplateBlueprint(): BlueprintSpec {
+export function containsArabicText(text: string): boolean {
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      (code >= 0x0600 && code <= 0x06ff) ||
+      (code >= 0x0750 && code <= 0x077f) ||
+      (code >= 0x08a0 && code <= 0x08ff) ||
+      (code >= 0xfb50 && code <= 0xfdff) ||
+      (code >= 0xfe70 && code <= 0xfeff)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function createTemplateBlueprint(lang: StudioLang = 'en'): BlueprintSpec {
+  const isAr = lang === 'ar';
   return {
     project: {
       name: 'offline_inventory_core',
@@ -240,6 +268,7 @@ export function createTemplateBlueprint(): BlueprintSpec {
       archetype: 'cli_tool',
       architecture_style: 'modular',
       offline_only: true,
+      language: lang,
     },
     red_line_rules: {
       forbid_unsafe: true,
@@ -255,7 +284,9 @@ export function createTemplateBlueprint(): BlueprintSpec {
       {
         name: 'WarehouseItem',
         kind: 'struct',
-        description: 'Validated inventory record tracked offline',
+        description: isAr
+          ? 'سجل مخزون محلي يتم التحقق من صحته بدون إنترنت'
+          : 'Validated inventory record tracked offline',
         fields: [
           {
             name: 'sku',
@@ -311,7 +342,7 @@ export function createTemplateBlueprint(): BlueprintSpec {
       {
         name: 'ItemCondition',
         kind: 'enum',
-        description: 'Deterministic physical item state',
+        description: isAr ? 'حالة العنصر الحتمية داخل النظام' : 'Deterministic physical item state',
         fields: [],
         variants: ['New', 'Inspected', 'Quarantined'],
       },
@@ -319,7 +350,9 @@ export function createTemplateBlueprint(): BlueprintSpec {
     operations: [
       {
         name: 'register_item',
-        description: 'Validate and register a warehouse item offline',
+        description: isAr
+          ? 'التحقق من سجل المخزون وتسجيله محلياً بدون اتصال'
+          : 'Validate and register a warehouse item offline',
         input_entity: 'WarehouseItem',
         params: [
           {
@@ -342,13 +375,18 @@ export function createTemplateBlueprint(): BlueprintSpec {
       raw_image_files: [],
     },
     ui_layout_spec: {
-      title: 'Offline Inventory Control Panel',
+      enabled: true,
+      title: isAr ? 'لوحة تحكم المخزون المحلي' : 'Offline Inventory Control Panel',
+      theme_mode: 'dark',
+      direction: 'auto',
+      layout_preset: 'sidebar_dashboard',
       palette: {
         primary: '#1D4ED8',
         secondary: '#0F766E',
         background: '#0F172A',
         surface: '#1E293B',
         text: '#F8FAFC',
+        border: '#334155',
       },
       canvas_width: 1280,
       canvas_height: 800,

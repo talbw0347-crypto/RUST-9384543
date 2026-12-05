@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Plus, Trash2, Download, Upload } from 'lucide-react';
+import { Plus, Trash2, Download, Upload, FileText } from 'lucide-react';
+import { parsePromptToBlueprint } from '../engine/promptParser';
 import {
   Archetype,
   ArchitectureStyle,
@@ -8,6 +9,10 @@ import {
   EntitySpec,
   FieldSpec,
   OperationSpec,
+  StudioLang,
+  UiDirection,
+  UiLayoutPreset,
+  UiThemeMode,
 } from '../engine/types';
 
 type SlotSection = 'project' | 'entities' | 'operations' | 'ui' | 'protection' | 'json';
@@ -30,6 +35,7 @@ const COMMON_TYPES = [
 ];
 
 export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange }) => {
+  const isAr = (spec.project.language ?? 'en') === 'ar';
   const [section, setSection] = useState<SlotSection>('project');
   const [rawJsonText, setRawJsonText] = useState<string>(() => JSON.stringify(spec, null, 2));
   const [jsonError, setJsonError] = useState<string | null>(null);
@@ -39,6 +45,22 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
   const [forbiddenInput, setForbiddenInput] = useState<string>(
     spec.red_line_rules.forbidden_dependencies.join(', '),
   );
+  const [promptInput, setPromptInput] = useState<string>(
+    'أريد نظام إدارة متجر فيه كيان منتج يشمل الاسم والسعر والكمية والحالة، وكيان عميل يشمل الاسم والهاتف، مع عمليات إضافة منتج وحذف منتج والبحث عن عميل',
+  );
+  const [promptError, setPromptError] = useState<string | null>(null);
+
+  const handleParsePrompt = (rawText: string = promptInput) => {
+    try {
+      const { spec: parsed } = parsePromptToBlueprint(rawText);
+      setPromptError(null);
+      onChange(parsed);
+      setAllowedInput(parsed.red_line_rules.allowed_dependencies.join(', '));
+      setForbiddenInput(parsed.red_line_rules.forbidden_dependencies.join(', '));
+    } catch (err) {
+      setPromptError(err instanceof Error ? err.message : 'Prompt parse error');
+    }
+  };
 
   const switchSection = (next: SlotSection) => {
     if (next === 'json') {
@@ -164,9 +186,14 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
     try {
       const parsed = JSON.parse(rawJsonText) as BlueprintSpec;
       if (!parsed || typeof parsed !== 'object' || !parsed.project) {
-        setJsonError('Blueprint JSON must include a valid "project" object.');
+        setJsonError(
+          isAr
+            ? 'يجب أن يحتوي ملف JSON على كائن "project" صالح.'
+            : 'Blueprint JSON must include a valid "project" object.',
+        );
         return;
       }
+      parsed.project.language = parsed.project.language === 'ar' ? 'ar' : 'en';
       setJsonError(null);
       onChange(parsed);
       setAllowedInput((parsed.red_line_rules?.allowed_dependencies ?? []).join(', '));
@@ -180,13 +207,25 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > 4 * 1024 * 1024) {
-      setJsonError('Blueprint file exceeds 4 MiB limit.');
+      setJsonError(
+        isAr ? 'حجم ملف المخطط يتجاوز حد 4 ميجابايت.' : 'Blueprint file exceeds 4 MiB limit.',
+      );
       return;
     }
     const text = await file.text();
     setRawJsonText(text);
     try {
       const parsed = JSON.parse(text) as BlueprintSpec;
+      if (!parsed || typeof parsed !== 'object' || !parsed.project) {
+        setJsonError(
+          isAr
+            ? 'يجب أن يحتوي ملف JSON على كائن "project" صالح.'
+            : 'Blueprint JSON must include a valid "project" object.',
+        );
+        setSection('json');
+        return;
+      }
+      parsed.project.language = parsed.project.language === 'ar' ? 'ar' : 'en';
       setJsonError(null);
       onChange(parsed);
       setAllowedInput((parsed.red_line_rules?.allowed_dependencies ?? []).join(', '));
@@ -208,14 +247,23 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
     URL.revokeObjectURL(url);
   };
 
-  const subTabs: Array<{ id: SlotSection; label: string }> = [
-    { id: 'project', label: '01. Project & Red-Line Rules' },
-    { id: 'entities', label: `02. Entities (${spec.entities.length})` },
-    { id: 'operations', label: `03. Operations (${spec.operations.length})` },
-    { id: 'ui', label: '04. UI Layout' },
-    { id: 'protection', label: '05. File Protection' },
-    { id: 'json', label: '06. Raw JSON' },
-  ];
+  const subTabs: Array<{ id: SlotSection; label: string }> = isAr
+    ? [
+        { id: 'project', label: '01. الهوية والخطوط الحمراء' },
+        { id: 'entities', label: `02. الكيانات (${spec.entities.length})` },
+        { id: 'operations', label: `03. العمليات (${spec.operations.length})` },
+        { id: 'ui', label: '04. تخطيط الواجهة' },
+        { id: 'protection', label: '05. حماية الملفات' },
+        { id: 'json', label: '06. JSON الخام' },
+      ]
+    : [
+        { id: 'project', label: '01. Project & Red-Line Rules' },
+        { id: 'entities', label: `02. Entities (${spec.entities.length})` },
+        { id: 'operations', label: `03. Operations (${spec.operations.length})` },
+        { id: 'ui', label: '04. UI Layout' },
+        { id: 'protection', label: '05. File Protection' },
+        { id: 'json', label: '06. Raw JSON' },
+      ];
 
   return (
     <div className="space-y-6">
@@ -240,7 +288,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
         <div className="flex items-center gap-2 shrink-0">
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0">
             <Upload className="h-3.5 w-3.5" />
-            Import JSON
+            {isAr ? 'استيراد JSON' : 'Import JSON'}
             <input
               type="file"
               accept=".json,application/json"
@@ -254,27 +302,96 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
           >
             <Download className="h-3.5 w-3.5" />
-            Export JSON
+            {isAr ? 'تصدير JSON' : 'Export JSON'}
           </button>
         </div>
       </div>
 
       {section === 'project' && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="space-y-6">
+          <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  {isAr
+                    ? 'المحلل الحتمي للنصوص (from-prompt — أوفلاين 100%)'
+                    : 'Deterministic Offline Prompt-to-Blueprint (from-prompt)'}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {isAr
+                    ? 'يحوّل الوصف العربي أو الإنجليزي عبر القواعد والقاموس المحلي إلى كيانات وعمليات Rust صالحة بدون أي شبكة.'
+                    : 'Rule-and-dictionary parser converting Arabic or English text directly into typed entities and operations offline.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sample =
+                      'أريد نظام إدارة متجر فيه كيان منتج يشمل الاسم والسعر والكمية والحالة، وكيان عميل يشمل الاسم والهاتف، مع عمليات إضافة منتج وحذف منتج والبحث عن عميل';
+                    setPromptInput(sample);
+                    handleParsePrompt(sample);
+                  }}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                >
+                  {isAr ? 'نموذج متجر عربي' : 'Arabic Store Sample'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const sample =
+                      'Build offline simulation engine with dashboard ui, entity Particle having weight, velocity, and active status, plus create Particle and calculate Particle';
+                    setPromptInput(sample);
+                    handleParsePrompt(sample);
+                  }}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap shrink-0"
+                >
+                  {isAr ? 'نموذج محاكاة + واجهة' : 'Sim + UI Sample'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleParsePrompt(promptInput)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  {isAr ? 'تحليل وبناء المخطط' : 'Parse Prompt -> Blueprint'}
+                </button>
+              </div>
+            </div>
+            <textarea
+              rows={2}
+              dir="auto"
+              value={promptInput}
+              onChange={(e) => setPromptInput(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+            />
+            {promptError && (
+              <p className="text-xs font-medium text-red-700">{promptError}</p>
+            )}
+          </section>
+
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                01. Project Identity & Archetype
+                {isAr
+                  ? '01. هوية المشروع ونمط البناء'
+                  : '01. Project Identity & Archetype'}
               </h2>
               <p className="mt-1 text-xs text-slate-500">
-                Explicit crate identifier, target pattern, and offline isolation policy.
+                {isAr
+                  ? 'اسم الحزمة الصريح، نمط التطبيق، لغة المخرجات، وسياسة العزل الأوفلاين.'
+                  : 'Explicit crate identifier, target pattern, localization, and offline isolation policy.'}
               </p>
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-700">Crate Name (snake_case)</span>
+                <span className="text-xs font-medium text-slate-700">
+                  {isAr ? 'اسم الحزمة (snake_case)' : 'Crate Name (snake_case)'}
+                </span>
                 <input
+                  dir="ltr"
                   type="text"
                   value={spec.project.name}
                   onChange={(e) => updateProject('name', e.target.value)}
@@ -283,8 +400,11 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-700">Semver Version</span>
+                <span className="text-xs font-medium text-slate-700">
+                  {isAr ? 'إصدار Semver' : 'Semver Version'}
+                </span>
                 <input
+                  dir="ltr"
                   type="text"
                   value={spec.project.version}
                   onChange={(e) => updateProject('version', e.target.value)}
@@ -293,8 +413,11 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-700">Archetype</span>
+                <span className="text-xs font-medium text-slate-700">
+                  {isAr ? 'نمط المشروع' : 'Archetype'}
+                </span>
                 <select
+                  dir="ltr"
                   value={spec.project.archetype}
                   onChange={(e) => updateProject('archetype', e.target.value as Archetype)}
                   className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
@@ -306,8 +429,11 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-700">Architecture Style</span>
+                <span className="text-xs font-medium text-slate-700">
+                  {isAr ? 'الأسلوب المعماري' : 'Architecture Style'}
+                </span>
                 <select
+                  dir="ltr"
                   value={spec.project.architecture_style}
                   onChange={(e) =>
                     updateProject('architecture_style', e.target.value as ArchitectureStyle)
@@ -316,6 +442,20 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
                 >
                   <option value="modular">modular (lib.rs + main.rs)</option>
                   <option value="monolithic_clean">monolithic_clean (main.rs)</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1.5 sm:col-span-2">
+                <span className="text-xs font-medium text-slate-700">
+                  {isAr ? 'لغة التوليد والتقارير (CLI & RTL UI)' : 'Studio & Diagnostics Language'}
+                </span>
+                <select
+                  value={spec.project.language ?? 'en'}
+                  onChange={(e) => updateProject('language', e.target.value as StudioLang)}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                >
+                  <option value="en">English (en / LTR)</option>
+                  <option value="ar">العربية (ar / RTL تلقائي)</option>
                 </select>
               </label>
             </div>
@@ -329,10 +469,12 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
               />
               <div>
                 <span className="block text-sm font-medium text-slate-900">
-                  Enforce offline_only=true
+                  {isAr ? 'فرض وضع الأوفلاين الصارم offline_only=true' : 'Enforce offline_only=true'}
                 </span>
                 <span className="block text-xs text-slate-500">
-                  Blocks network crates (reqwest, hyper, ureq, curl) during Stage 2 validation.
+                  {isAr
+                    ? 'يمنع حزم الشبكة (reqwest, hyper, ureq, curl) أثناء التحقق في المرحلة الثانية.'
+                    : 'Blocks network crates (reqwest, hyper, ureq, curl) during Stage 2 validation.'}
                 </span>
               </div>
             </label>
@@ -341,20 +483,28 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
           <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                02. Red-Line Safety Shield
+                {isAr ? '02. درع الأمان والخطوط الحمراء' : '02. Red-Line Safety Shield'}
               </h2>
               <p className="mt-1 text-xs text-slate-500">
-                Hard bounds, compiler lint directives, dependency lists, and secret checks.
+                {isAr
+                  ? 'الحدود الصارمة، قواعد المصرّف، قوائم الاعتماديات المسموحة والممنوعة، وفحص الأسرار.'
+                  : 'Hard bounds, compiler lint directives, dependency lists, and secret checks.'}
               </p>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {(
                 [
-                  ['forbid_unsafe', 'Forbid unsafe_code'],
-                  ['forbid_unwrap_in_app_logic', 'Forbid unwrap() / expect()'],
-                  ['sanitize_inputs', 'Sanitize string inputs'],
-                  ['forbid_hardcoded_secrets', 'Forbid hardcoded secrets'],
+                  ['forbid_unsafe', isAr ? 'منع unsafe_code' : 'Forbid unsafe_code'],
+                  [
+                    'forbid_unwrap_in_app_logic',
+                    isAr ? 'منع unwrap() / expect()' : 'Forbid unwrap() / expect()',
+                  ],
+                  ['sanitize_inputs', isAr ? 'تعقيم المدخلات النصية' : 'Sanitize string inputs'],
+                  [
+                    'forbid_hardcoded_secrets',
+                    isAr ? 'منع الأسرار المضمّنة' : 'Forbid hardcoded secrets',
+                  ],
                 ] as const
               ).map(([key, label]) => (
                 <label
@@ -431,6 +581,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
               </label>
             </div>
           </section>
+          </div>
         </div>
       )}
 
@@ -909,64 +1060,126 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                Deterministic UI Palette & Grid Layout Slots
+                {isAr
+                  ? 'مواصفات الواجهة الرسومية الحتمية والتخطيط الشبكي'
+                  : 'Deterministic UI Palette & Layout Slots'}
               </h2>
               <p className="text-xs text-slate-500">
-                Emits ui/layout.css and ui/index.html directly from explicit hex tokens and pixel coordinates.
+                {isAr
+                  ? 'توليد ui/index.html و ui/layout.css و ui/app.js محلياً بالكامل (أوفلاين 100%) مع دعم RTL/LTR والسمات والقوالب.'
+                  : 'Emits self-contained offline ui/index.html, ui/layout.css, and ui/app.js from explicit slots, theme, preset, and coordinates.'}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (spec.ui_layout_spec) {
-                  onChange({ ...spec, ui_layout_spec: null });
-                } else {
-                  onChange({
-                    ...spec,
-                    ui_layout_spec: {
-                      title: `${spec.project.name} UI`,
-                      palette: {
-                        primary: '#1D4ED8',
-                        secondary: '#0F766E',
-                        background: '#0F172A',
-                        surface: '#1E293B',
-                        text: '#F8FAFC',
+            <div className="flex flex-wrap items-center gap-2">
+              {spec.ui_layout_spec && (
+                <label className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 whitespace-nowrap shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={spec.ui_layout_spec.enabled}
+                    onChange={(e) =>
+                      onChange({
+                        ...spec,
+                        ui_layout_spec: {
+                          ...spec.ui_layout_spec!,
+                          enabled: e.target.checked,
+                        },
+                      })
+                    }
+                    className="h-3.5 w-3.5 rounded border-slate-300"
+                  />
+                  <span>{isAr ? 'توليد ملفات الواجهة' : 'Emit UI Files'}</span>
+                </label>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (spec.ui_layout_spec) {
+                    onChange({ ...spec, ui_layout_spec: null });
+                  } else {
+                    onChange({
+                      ...spec,
+                      ui_layout_spec: {
+                        enabled: true,
+                        title: isAr ? `واجهة ${spec.project.name}` : `${spec.project.name} UI`,
+                        theme_mode: 'dark',
+                        direction: 'auto',
+                        layout_preset: 'sidebar_dashboard',
+                        palette: {
+                          primary: '#1D4ED8',
+                          secondary: '#0F766E',
+                          background: '#0F172A',
+                          surface: '#1E293B',
+                          text: '#F8FAFC',
+                          border: '#334155',
+                        },
+                        canvas_width: 1280,
+                        canvas_height: 800,
+                        regions: [
+                          {
+                            id: 'header_bar',
+                            role: 'header',
+                            x: 0,
+                            y: 0,
+                            width: 1280,
+                            height: 64,
+                          },
+                          {
+                            id: 'nav_rail',
+                            role: 'sidebar',
+                            x: 0,
+                            y: 64,
+                            width: 260,
+                            height: 672,
+                          },
+                          {
+                            id: 'main_panel',
+                            role: 'main',
+                            x: 260,
+                            y: 64,
+                            width: 1020,
+                            height: 672,
+                          },
+                          {
+                            id: 'status_bar',
+                            role: 'footer',
+                            x: 0,
+                            y: 736,
+                            width: 1280,
+                            height: 64,
+                          },
+                        ],
                       },
-                      canvas_width: 1280,
-                      canvas_height: 800,
-                      regions: [
-                        {
-                          id: 'header_bar',
-                          role: 'header',
-                          x: 0,
-                          y: 0,
-                          width: 1280,
-                          height: 64,
-                        },
-                        {
-                          id: 'main_panel',
-                          role: 'main',
-                          x: 0,
-                          y: 64,
-                          width: 1280,
-                          height: 736,
-                        },
-                      ],
-                    },
-                  });
-                }
-              }}
-              className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50"
-            >
-              {spec.ui_layout_spec ? 'Disable UI Assets' : 'Enable UI Assets'}
-            </button>
+                    });
+                  }
+                }}
+                className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                {spec.ui_layout_spec
+                  ? isAr
+                    ? 'إزالة مواصفات الواجهة'
+                    : 'Remove UI Spec'
+                  : isAr
+                    ? 'إنشاء مواصفات الواجهة'
+                    : 'Enable UI Spec'}
+              </button>
+            </div>
           </div>
 
           {spec.ui_layout_spec && (
             <div className="space-y-6">
+              {!spec.ui_layout_spec.enabled && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+                  {isAr
+                    ? 'مواصفات الواجهة محفوظة لكن التوليد معطّل (enabled = false). فعّل "توليد ملفات الواجهة" لإنتاج ui/index.html و ui/layout.css و ui/app.js.'
+                    : 'UI layout specification is present with enabled = false. Check "Emit UI Files" above to emit ui/index.html, ui/layout.css, and ui/app.js.'}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <label className="block space-y-1">
-                  <span className="text-xs font-medium text-slate-700">Window Title</span>
+                  <span className="text-xs font-medium text-slate-700">
+                    {isAr ? 'عنوان الواجهة' : 'Window Title'}
+                  </span>
                   <input
                     type="text"
                     value={spec.ui_layout_spec.title}
@@ -980,7 +1193,9 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
                   />
                 </label>
                 <label className="block space-y-1">
-                  <span className="text-xs font-medium text-slate-700">Canvas Width (px)</span>
+                  <span className="text-xs font-medium text-slate-700">
+                    {isAr ? 'عرض اللوحة (px)' : 'Canvas Width (px)'}
+                  </span>
                   <input
                     type="number"
                     value={spec.ui_layout_spec.canvas_width}
@@ -997,7 +1212,9 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
                   />
                 </label>
                 <label className="block space-y-1">
-                  <span className="text-xs font-medium text-slate-700">Canvas Height (px)</span>
+                  <span className="text-xs font-medium text-slate-700">
+                    {isAr ? 'ارتفاع اللوحة (px)' : 'Canvas Height (px)'}
+                  </span>
                   <input
                     type="number"
                     value={spec.ui_layout_spec.canvas_height}
@@ -1015,12 +1232,125 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
                 </label>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-                {(['primary', 'secondary', 'background', 'surface', 'text'] as const).map(
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-700">
+                    {isAr ? 'نمط التخطيط (layout_preset)' : 'Layout Preset'}
+                  </span>
+                  <select
+                    value={spec.ui_layout_spec.layout_preset}
+                    onChange={(e) =>
+                      onChange({
+                        ...spec,
+                        ui_layout_spec: {
+                          ...spec.ui_layout_spec!,
+                          layout_preset: e.target.value as UiLayoutPreset,
+                        },
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm"
+                  >
+                    <option value="sidebar_dashboard">
+                      {isAr ? 'sidebar_dashboard (لوحة بشريط جانبي)' : 'sidebar_dashboard'}
+                    </option>
+                    <option value="form_table">
+                      {isAr ? 'form_table (نموذج + جدول)' : 'form_table'}
+                    </option>
+                    <option value="split_workspace">
+                      {isAr ? 'split_workspace (مساحة منقسمة)' : 'split_workspace'}
+                    </option>
+                    <option value="card_grid">
+                      {isAr ? 'card_grid (شبكة بطاقات)' : 'card_grid'}
+                    </option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-700">
+                    {isAr ? 'السمة اللونية (theme_mode)' : 'Theme Mode'}
+                  </span>
+                  <select
+                    value={spec.ui_layout_spec.theme_mode}
+                    onChange={(e) => {
+                      const nextTheme = e.target.value as UiThemeMode;
+                      const presetPalettes = {
+                        dark: {
+                          primary: '#2563EB',
+                          secondary: '#0D9488',
+                          background: '#0F172A',
+                          surface: '#1E293B',
+                          text: '#F8FAFC',
+                          border: '#334155',
+                        },
+                        light: {
+                          primary: '#1D4ED8',
+                          secondary: '#0F766E',
+                          background: '#F8FAFC',
+                          surface: '#FFFFFF',
+                          text: '#0F172A',
+                          border: '#CBD5E1',
+                        },
+                        high_contrast: {
+                          primary: '#FACC15',
+                          secondary: '#38BDF8',
+                          background: '#000000',
+                          surface: '#111827',
+                          text: '#FFFFFF',
+                          border: '#F8FAFC',
+                        },
+                      } as const;
+                      onChange({
+                        ...spec,
+                        ui_layout_spec: {
+                          ...spec.ui_layout_spec!,
+                          theme_mode: nextTheme,
+                          palette: presetPalettes[nextTheme],
+                        },
+                      });
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm"
+                  >
+                    <option value="dark">{isAr ? 'dark (داكن)' : 'dark'}</option>
+                    <option value="light">{isAr ? 'light (فاتح)' : 'light'}</option>
+                    <option value="high_contrast">
+                      {isAr ? 'high_contrast (تباين عالٍ)' : 'high_contrast'}
+                    </option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-xs font-medium text-slate-700">
+                    {isAr ? 'اتجاه النص (direction)' : 'Text Direction'}
+                  </span>
+                  <select
+                    value={spec.ui_layout_spec.direction}
+                    onChange={(e) =>
+                      onChange({
+                        ...spec,
+                        ui_layout_spec: {
+                          ...spec.ui_layout_spec!,
+                          direction: e.target.value as UiDirection,
+                        },
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm"
+                  >
+                    <option value="auto">{isAr ? 'auto (تلقائي حسب اللغة)' : 'auto'}</option>
+                    <option value="rtl">{isAr ? 'rtl (يمين إلى يسار)' : 'rtl'}</option>
+                    <option value="ltr">{isAr ? 'ltr (يسار إلى يمين)' : 'ltr'}</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                {(['primary', 'secondary', 'background', 'surface', 'text', 'border'] as const).map(
                   (token) => (
                     <label key={token} className="block space-y-1.5">
                       <span className="text-xs font-medium capitalize text-slate-700">{token}</span>
-                      <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5">
+                      <div
+                        dir="ltr"
+                        className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5"
+                      >
                         <input
                           type="color"
                           value={
@@ -1068,7 +1398,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-800">
-                    Grid Regions (px coordinates)
+                    {isAr ? 'مناطق التخطيط الشبكي (إحداثيات px)' : 'Grid Regions (px coordinates)'}
                   </span>
                   <button
                     type="button"
@@ -1091,15 +1421,15 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
                         },
                       })
                     }
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
                   >
                     <Plus className="h-3.5 w-3.5" />
-                    Add Region
+                    {isAr ? 'إضافة منطقة' : 'Add Region'}
                   </button>
                 </div>
 
                 <div className="overflow-x-auto">
-                  <table className="w-full border-collapse text-left text-xs">
+                  <table dir="ltr" className="w-full border-collapse text-left text-xs">
                     <thead>
                       <tr className="border-b border-slate-200 text-slate-500">
                         <th className="py-2 pr-3 font-medium">Region ID</th>
@@ -1184,7 +1514,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
                               }}
                               className="text-xs font-medium text-red-600 hover:underline"
                             >
-                              Delete
+                              {isAr ? 'حذف' : 'Delete'}
                             </button>
                           </td>
                         </tr>
@@ -1246,6 +1576,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
               <label key={key} className="block space-y-1.5">
                 <span className="text-xs font-medium text-slate-700">{label}</span>
                 <input
+                  dir="ltr"
                   type="text"
                   value={spec.file_protection[key]}
                   onChange={(e) =>
@@ -1270,18 +1601,20 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                Structured BlueprintSpec JSON
+                {isAr ? 'مخطط JSON الهيكلي (BlueprintSpec)' : 'Structured BlueprintSpec JSON'}
               </h2>
               <p className="text-xs text-slate-500">
-                Inspect or edit the canonical JSON serialized specification directly.
+                {isAr
+                  ? 'افحص أو عدّل المواصفة المعيارية بصيغة JSON مباشرة.'
+                  : 'Inspect or edit the canonical JSON serialized specification directly.'}
               </p>
             </div>
             <button
               type="button"
               onClick={handleApplyRawJson}
-              className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
+              className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
             >
-              Apply JSON to Studio
+              {isAr ? 'تطبيق JSON على الاستوديو' : 'Apply JSON to Studio'}
             </button>
           </div>
           {jsonError && (
@@ -1290,11 +1623,12 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
             </div>
           )}
           <textarea
+            dir="ltr"
             value={rawJsonText}
             onChange={(e) => setRawJsonText(e.target.value)}
             rows={22}
             spellCheck={false}
-            className="code-editor w-full rounded-lg border border-slate-200 bg-slate-950 p-4 text-xs leading-relaxed text-slate-100 focus:border-blue-500 focus:outline-none"
+            className="code-editor w-full rounded-lg border border-slate-200 bg-slate-950 p-4 text-left text-xs leading-relaxed text-slate-100 focus:border-blue-500 focus:outline-none"
           />
         </div>
       )}

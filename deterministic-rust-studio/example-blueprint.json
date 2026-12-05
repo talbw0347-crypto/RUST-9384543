@@ -1,0 +1,179 @@
+{
+  "project": {
+    "name": "offline_inventory_core",
+    "version": "0.1.0",
+    "archetype": "cli_tool",
+    "architecture_style": "modular",
+    "offline_only": true,
+    "language": "ar"
+  },
+  "red_line_rules": {
+    "forbid_unsafe": true,
+    "forbid_unwrap_in_app_logic": true,
+    "max_input_bytes": 1048576,
+    "max_depth_or_items": 10000,
+    "allowed_dependencies": [],
+    "forbidden_dependencies": [
+      "reqwest",
+      "hyper",
+      "ureq",
+      "curl"
+    ],
+    "sanitize_inputs": true,
+    "forbid_hardcoded_secrets": true
+  },
+  "entities": [
+    {
+      "name": "WarehouseItem",
+      "kind": "struct",
+      "description": "سجل مخزون محلي يتم التحقق من صحته بدون إنترنت",
+      "fields": [
+        {
+          "name": "sku",
+          "field_type": "String",
+          "required": true,
+          "constraints": {
+            "min_len": 3,
+            "max_len": 32,
+            "non_empty": true,
+            "range_min": null,
+            "range_max": null
+          }
+        },
+        {
+          "name": "quantity",
+          "field_type": "u64",
+          "required": true,
+          "constraints": {
+            "min_len": null,
+            "max_len": null,
+            "non_empty": false,
+            "range_min": 0.0,
+            "range_max": 1000000.0
+          }
+        },
+        {
+          "name": "notes",
+          "field_type": "Option<String>",
+          "required": false,
+          "constraints": {
+            "min_len": null,
+            "max_len": 256,
+            "non_empty": false,
+            "range_min": null,
+            "range_max": null
+          }
+        },
+        {
+          "name": "tags",
+          "field_type": "Vec<String>",
+          "required": false,
+          "constraints": {
+            "min_len": null,
+            "max_len": 64,
+            "non_empty": false,
+            "range_min": null,
+            "range_max": null
+          }
+        }
+      ],
+      "variants": []
+    },
+    {
+      "name": "ItemCondition",
+      "kind": "enum",
+      "description": "حالة العنصر الحتمية داخل المخزون",
+      "fields": [],
+      "variants": [
+        "New",
+        "Inspected",
+        "Quarantined"
+      ]
+    }
+  ],
+  "operations": [
+    {
+      "name": "register_item",
+      "description": "التحقق من عنصر المخزون وتسجيله أوفلاين",
+      "input_entity": "WarehouseItem",
+      "params": [
+        {
+          "name": "operator_code",
+          "param_type": "String"
+        }
+      ],
+      "output_type": "String",
+      "error_variant": "InventoryValidation",
+      "preconditions": [
+        "input.sku length is 3..=32 bytes and non-empty",
+        "operator_code passes text sanitization"
+      ],
+      "postconditions": [
+        "returns deterministic registration identifier"
+      ]
+    }
+  ],
+  "seed_sources": {
+    "rust_files": [],
+    "schema_files": [],
+    "raw_image_files": []
+  },
+  "ui_layout_spec": {
+    "enabled": true,
+    "title": "لوحة تحكم المخزون المحلي",
+    "theme_mode": "dark",
+    "direction": "rtl",
+    "layout_preset": "sidebar_dashboard",
+    "palette": {
+      "primary": "#1D4ED8",
+      "secondary": "#0F766E",
+      "background": "#0F172A",
+      "surface": "#1E293B",
+      "text": "#F8FAFC",
+      "border": "#334155"
+    },
+    "canvas_width": 1280,
+    "canvas_height": 800,
+    "regions": [
+      {
+        "id": "header_bar",
+        "role": "header",
+        "x": 0,
+        "y": 0,
+        "width": 1280,
+        "height": 64
+      },
+      {
+        "id": "nav_sidebar",
+        "role": "sidebar",
+        "x": 0,
+        "y": 64,
+        "width": 260,
+        "height": 672
+      },
+      {
+        "id": "main_grid",
+        "role": "main",
+        "x": 260,
+        "y": 64,
+        "width": 1020,
+        "height": 672
+      },
+      {
+        "id": "status_footer",
+        "role": "footer",
+        "x": 0,
+        "y": 736,
+        "width": 1280,
+        "height": 64
+      }
+    ]
+  },
+  "file_protection": {
+    "preserve_user_blocks": true,
+    "generated_start_prefix": "// [GENERATED-START:",
+    "generated_end_prefix": "// [GENERATED-END:",
+    "user_start_prefix": "// [USER-CODE-START:",
+    "user_end_prefix": "// [USER-CODE-END:"
+  }
+}
