@@ -1,42 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use crate::error::{Severity, StudioError, ValidationIssue};
-use crate::i18n::{Lang, pick};
-use crate::schema::{Archetype, BlueprintSpec, EntityKind};
-
-const RUST_KEYWORDS: &[&str] = &[
-    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
-    "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "if", "impl", "in",
-    "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref",
-    "return", "self", "Self", "static", "struct", "super", "trait", "true", "try", "type",
-    "typeof", "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
-];
-
-const NETWORK_CRATES: &[&str] = &[
-    "reqwest",
-    "hyper",
-    "ureq",
-    "isahc",
-    "surf",
-    "curl",
-    "lettre",
-    "tonic",
-    "tungstenite",
-    "tokio_tungstenite",
-];
-
-const SECRET_MARKERS: &[&str] = &[
-    "sk_live_",
-    "sk_test_",
-    "ghp_",
-    "akia",
-    "-----begin private key-----",
-    "-----begin rsa private key-----",
-    "api_key=",
-    "secret_key=",
-    "password=",
-];
+use crate::i18n::{pick, Lang};
+use crate::rules::is_valid_hex_color;
+use crate::rules::{
+    normalize_crate_name, MAX_INPUT_BYTES_CAP, MAX_ITEMS_CAP, NETWORK_CRATES, SECRET_MARKERS,
+};
+pub use crate::rules::{is_rust_keyword, is_valid_pascal_ident, is_valid_snake_ident};
+use crate::schema::{Archetype, BlueprintSpec, DeletePolicy, EntityKind, FieldType, RelationEffectKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationReport {
@@ -67,6 +39,7 @@ pub fn validate_blueprint_with_lang(
     validate_seed_sources(spec, lang, &mut issues);
     validate_entities(spec, lang, &mut issues);
     validate_operations(spec, lang, &mut issues);
+    validate_relations(spec, lang, &mut issues);
     validate_ui_layout(spec, lang, &mut issues);
     validate_file_protection(spec, lang, &mut issues);
 
@@ -151,7 +124,7 @@ fn validate_project(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<Validatio
 fn validate_red_lines(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<ValidationIssue>) {
     let rules = &spec.red_line_rules;
 
-    if rules.max_input_bytes == 0 || rules.max_input_bytes > 104_857_600 {
+    if rules.max_input_bytes == 0 || rules.max_input_bytes > MAX_INPUT_BYTES_CAP {
         push_err(
             issues,
             "E003",
@@ -164,7 +137,7 @@ fn validate_red_lines(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<Validat
         );
     }
 
-    if rules.max_depth_or_items == 0 || rules.max_depth_or_items > 1_000_000 {
+    if rules.max_depth_or_items == 0 || rules.max_depth_or_items > MAX_ITEMS_CAP {
         push_err(
             issues,
             "E004",
@@ -860,42 +833,269 @@ fn validate_file_protection(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<V
     }
 }
 
-pub fn is_rust_keyword(ident: &str) -> bool {
-    RUST_KEYWORDS.contains(&ident)
+fn validate_relations(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<ValidationIssue>) {
+    let mut seen_names = BTreeSet::new();
+    for (idx, rel) in spec.relations.iter().enumerate() {
+        let r_path = format!("relations[{idx}]");
+        if spec.red_line_rules.forbid_hardcoded_secrets {
+            check_secret_string(&rel.name, &format!("{r_path}.name"), lang, issues);
+        }
+        if !is_valid_snake_ident(&rel.name) {
+            let msg = match lang {
+                Lang::En => format!(
+                    "relation name '{}' must be a valid non-keyword snake_case identifier",
+                    rel.name
+                ),
+                Lang::Ar => format!(
+                    "اسم العلاقة '{}' يجب أن يكون معرّف snake_case صالحاً",
+                    rel.name
+                ),
+            };
+            push_err(issues, "E047", &format!("{r_path}.name"), msg);
+        }
+        if !seen_names.insert(rel.name.clone()) {
+            let msg = match lang {
+                Lang::En => format!("duplicate relation name '{}'", rel.name),
+                Lang::Ar => format!("اسم العلاقة مكرر: '{}'", rel.name),
+            };
+            push_err(issues, "E047", &format!("{r_path}.name"), msg);
+        }
+
+        let src_ent = spec.entities.iter().find(|e| e.name == rel.source_entity);
+        let tgt_ent = spec.entities.iter().find(|e| e.name == rel.target_entity);
+        if src_ent.is_none() {
+            let msg = match lang {
+                Lang::En => format!("relation source_entity '{}' does not exist", rel.source_entity),
+                Lang::Ar => format!("الكيان المصدر '{}' في العلاقة غير موجود", rel.source_entity),
+            };
+            push_err(issues, "E044", &format!("{r_path}.source_entity"), msg);
+        }
+        if tgt_ent.is_none() {
+            let msg = match lang {
+                Lang::En => format!("relation target_entity '{}' does not exist", rel.target_entity),
+                Lang::Ar => format!("الكيان الهدف '{}' في العلاقة غير موجود", rel.target_entity),
+            };
+            push_err(issues, "E044", &format!("{r_path}.target_entity"), msg);
+        }
+
+        if let Some(src) = src_ent {
+            if src.kind == EntityKind::Struct
+                && !src.fields.iter().any(|f| f.name == rel.source_field)
+            {
+                let msg = match lang {
+                    Lang::En => format!(
+                        "relation source_field '{}' not found on entity '{}'",
+                        rel.source_field, src.name
+                    ),
+                    Lang::Ar => format!(
+                        "الحقل المرجعي '{}' غير موجود في الكيان '{}'",
+                        rel.source_field, src.name
+                    ),
+                };
+                push_err(issues, "E045", &format!("{r_path}.source_field"), msg);
+            }
+        }
+
+        if let Some(tgt) = tgt_ent {
+            let valid_tgt_field = match tgt.kind {
+                EntityKind::Enum => rel.target_field == "label" || rel.target_field == "id",
+                EntityKind::Struct => {
+                    rel.target_field == "_uid"
+                        || tgt.fields.iter().any(|f| f.name == rel.target_field)
+                }
+            };
+            if !valid_tgt_field {
+                let msg = match lang {
+                    Lang::En => format!(
+                        "relation target_field '{}' not found on target entity '{}'",
+                        rel.target_field, tgt.name
+                    ),
+                    Lang::Ar => format!(
+                        "الحقل الهدف '{}' غير موجود في الكيان '{}'",
+                        rel.target_field, tgt.name
+                    ),
+                };
+                push_err(issues, "E045", &format!("{r_path}.target_field"), msg);
+            }
+        }
+
+        if let (Some(src), Some(tgt)) = (src_ent, tgt_ent) {
+            if src.kind == EntityKind::Struct {
+                if let Some(src_field) = src.fields.iter().find(|f| f.name == rel.source_field) {
+                    let type_compatible = if src_field.field_type.is_vec() {
+                        false
+                    } else {
+                        let src_base = src_field.field_type.innermost_base();
+                        match tgt.kind {
+                            EntityKind::Enum => match rel.target_field.as_str() {
+                                "label" => matches!(src_base, FieldType::String),
+                                "id" => matches!(
+                                    src_base,
+                                    FieldType::U64 | FieldType::I64 | FieldType::String
+                                ),
+                                _ => true,
+                            },
+                            EntityKind::Struct => {
+                                if rel.target_field == "_uid" {
+                                    matches!(
+                                        src_base,
+                                        FieldType::U64 | FieldType::I64 | FieldType::String
+                                    )
+                                } else if let Some(tgt_field) =
+                                    tgt.fields.iter().find(|f| f.name == rel.target_field)
+                                {
+                                    if tgt_field.field_type.is_vec() {
+                                        false
+                                    } else {
+                                        let tgt_base = tgt_field.field_type.innermost_base();
+                                        let both_numeric = matches!(
+                                            src_base,
+                                            FieldType::U64 | FieldType::I64 | FieldType::F64
+                                        ) && matches!(
+                                            tgt_base,
+                                            FieldType::U64 | FieldType::I64 | FieldType::F64
+                                        );
+                                        src_base == tgt_base || both_numeric
+                                    }
+                                } else {
+                                    true
+                                }
+                            }
+                        }
+                    };
+                    if !type_compatible {
+                        let msg = match lang {
+                            Lang::En => format!(
+                                "incompatible types for relation '{}': {}.{} ({}) -> {}.{}",
+                                rel.name,
+                                rel.source_entity,
+                                rel.source_field,
+                                src_field.field_type.to_rust_type(),
+                                rel.target_entity,
+                                rel.target_field
+                            ),
+                            Lang::Ar => format!(
+                                "أنواع الحقول غير متوافقة في العلاقة '{}': {}.{} ({}) -> {}.{}",
+                                rel.name,
+                                rel.source_entity,
+                                rel.source_field,
+                                src_field.field_type.to_rust_type(),
+                                rel.target_entity,
+                                rel.target_field
+                            ),
+                        };
+                        push_err(issues, "E049", &r_path, msg);
+                    }
+                }
+            }
+        }
+
+        if rel.source_entity == rel.target_entity && rel.on_delete == DeletePolicy::Cascade {
+            let msg = match lang {
+                Lang::En => format!(
+                    "self-referential relation '{}' on '{}' cannot use on_delete='cascade'",
+                    rel.name, rel.source_entity
+                ),
+                Lang::Ar => format!(
+                    "العلاقة الذاتية '{}' على الكيان '{}' لا يمكن أن تستخدم الحذف المتتالي (cascade)",
+                    rel.name, rel.source_entity
+                ),
+            };
+            push_err(issues, "E048", &format!("{r_path}.on_delete"), msg);
+        }
+
+        if rel.effect != RelationEffectKind::ReferenceOnly {
+            let src_ok = src_ent.is_some_and(|src| {
+                rel.source_delta_field.as_ref().is_some_and(|sf| {
+                    src.fields
+                        .iter()
+                        .any(|f| &f.name == sf && f.field_type.is_numeric())
+                })
+            });
+            let tgt_ok = tgt_ent.is_some_and(|tgt| {
+                rel.target_value_field.as_ref().is_some_and(|tf| {
+                    tgt.fields
+                        .iter()
+                        .any(|f| &f.name == tf && f.field_type.is_numeric())
+                })
+            });
+            if !src_ok || !tgt_ok {
+                push_err(
+                    issues,
+                    "E046",
+                    &r_path,
+                    pick(
+                        lang,
+                        "numeric effect relation requires valid numeric source_delta_field and target_value_field",
+                        "العلاقة ذات الأثر الرقمي تتطلب حقلاً رقمياً صالحاً في المصدر والهدف",
+                    ),
+                );
+            }
+        }
+    }
+
+    // Detect multi-hop directed cycles along cascade delete edges (target -> source)
+    let mut cascade_adj: BTreeMap<String, Vec<(usize, String, String)>> = BTreeMap::new();
+    for (idx, rel) in spec.relations.iter().enumerate() {
+        if rel.on_delete == DeletePolicy::Cascade
+            && rel.source_entity != rel.target_entity
+            && spec.entities.iter().any(|e| e.name == rel.source_entity)
+            && spec.entities.iter().any(|e| e.name == rel.target_entity)
+        {
+            cascade_adj
+                .entry(rel.target_entity.clone())
+                .or_default()
+                .push((idx, rel.source_entity.clone(), rel.name.clone()));
+        }
+    }
+
+    if !cascade_adj.is_empty() {
+        let mut color: BTreeMap<String, u8> = BTreeMap::new();
+        let mut reported_edges = BTreeSet::new();
+        let nodes: Vec<String> = cascade_adj.keys().cloned().collect();
+        for start in nodes {
+            if color.get(&start).copied().unwrap_or(0) == 0 {
+                dfs_cascade_cycles(
+                    &start,
+                    &cascade_adj,
+                    &mut color,
+                    &mut reported_edges,
+                    lang,
+                    issues,
+                );
+            }
+        }
+    }
 }
 
-pub fn is_valid_snake_ident(ident: &str) -> bool {
-    if ident.is_empty() || is_rust_keyword(ident) {
-        return false;
+fn dfs_cascade_cycles(
+    node: &str,
+    adj: &BTreeMap<String, Vec<(usize, String, String)>>,
+    color: &mut BTreeMap<String, u8>,
+    reported_edges: &mut BTreeSet<usize>,
+    lang: Lang,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    color.insert(node.to_string(), 1);
+    if let Some(edges) = adj.get(node) {
+        for (rel_idx, next_node, rel_name) in edges {
+            let state = color.get(next_node).copied().unwrap_or(0);
+            if state == 1 {
+                if reported_edges.insert(*rel_idx) {
+                    let msg = match lang {
+                        Lang::En => format!(
+                            "cyclic cascade delete detected involving '{rel_name}' ({next_node} -> {node})"
+                        ),
+                        Lang::Ar => format!(
+                            "تم اكتشاف دورة حذف متتالي (cascade cycle) عبر العلاقة '{rel_name}' ({next_node} -> {node})"
+                        ),
+                    };
+                    push_err(issues, "E048", &format!("relations[{rel_idx}].on_delete"), msg);
+                }
+            } else if state == 0 {
+                dfs_cascade_cycles(next_node, adj, color, reported_edges, lang, issues);
+            }
+        }
     }
-    if ident.starts_with('_') || ident.ends_with('_') || ident.contains("__") {
-        return false;
-    }
-    let mut chars = ident.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_lowercase() => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
-pub fn is_valid_pascal_ident(ident: &str) -> bool {
-    if ident.is_empty() || is_rust_keyword(ident) {
-        return false;
-    }
-    let mut chars = ident.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_uppercase() => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_alphanumeric())
-}
-
-fn is_valid_hex_color(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
-}
-
-fn normalize_crate_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase().replace('-', "_")
+    color.insert(node.to_string(), 2);
 }

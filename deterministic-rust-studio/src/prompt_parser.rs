@@ -1,11 +1,17 @@
 use crate::error::StudioError;
 use crate::i18n::{contains_arabic, Lang};
+use crate::normalizer::normalize_and_repair_blueprint;
+use crate::rules::{
+    normalize_arabic_surface, pascal_to_snake, sanitize_pascal_ident,
+    sanitize_snake_ident as rules_sanitize_snake_ident, semantic_key, transliterate_to_snake,
+    transliterate_to_snake_with_prefix,
+};
 use crate::schema::{
     Archetype, ArchitectureStyle, BlueprintSpec, ColorPalette, EntityKind, EntitySpec,
     FieldConstraints, FieldSpec, FieldType, FileProtectionSpec, LayoutRegion, OperationSpec,
     ParamSpec, ProjectSpec, RedLineRules, SeedSourcesSpec, UiLayoutSpec,
 };
-use crate::validator::{is_rust_keyword, validate_blueprint};
+use crate::validator::validate_blueprint;
 
 const MAX_PROMPT_BYTES: u64 = 1_048_576;
 
@@ -527,7 +533,7 @@ pub fn parse_prompt_to_blueprint(prompt: &str) -> Result<BlueprintSpec, StudioEr
         &entities,
     ));
 
-    let spec = BlueprintSpec {
+    let mut spec = BlueprintSpec {
         project: ProjectSpec {
             name: project_name,
             version: "0.1.0".to_string(),
@@ -539,29 +545,19 @@ pub fn parse_prompt_to_blueprint(prompt: &str) -> Result<BlueprintSpec, StudioEr
         red_line_rules: RedLineRules::default(),
         entities,
         operations,
+        relations: Vec::new(),
         seed_sources: SeedSourcesSpec::default(),
         ui_layout_spec,
         file_protection: FileProtectionSpec::default(),
     };
 
+    let _repair = normalize_and_repair_blueprint(&mut spec, language);
     validate_blueprint(&spec)?;
     Ok(spec)
 }
 
 fn tokenize_prompt(prompt: &str) -> Vec<Token> {
-    let mut normalized = String::with_capacity(prompt.len());
-    for ch in prompt.chars() {
-        if is_arabic_diacritic_or_tatweel(ch) {
-            continue;
-        }
-        let mapped = match ch {
-            'أ' | 'إ' | 'آ' | '\u{0671}' => 'ا',
-            '٠'..='٩' => char::from_u32(u32::from('0') + (ch as u32 - 0x0660)).unwrap_or(ch),
-            '۰'..='۹' => char::from_u32(u32::from('0') + (ch as u32 - 0x06F0)).unwrap_or(ch),
-            _ => ch,
-        };
-        normalized.push(mapped);
-    }
+    let normalized = normalize_arabic_surface(prompt);
 
     let mut raw_tokens: Vec<Token> = Vec::new();
     let mut current = String::new();
@@ -655,26 +651,6 @@ fn push_clitic_trimmed_word(word: &str, out: &mut Vec<Token>) {
 
     let key = semantic_key(&chosen);
     out.push(Token::Word { raw: chosen, key });
-}
-
-fn is_arabic_diacritic_or_tatweel(ch: char) -> bool {
-    matches!(ch as u32, 0x064B..=0x065F | 0x0670 | 0x0640)
-}
-
-fn semantic_key(word: &str) -> String {
-    let mut out = String::with_capacity(word.len());
-    for ch in word.chars() {
-        let mapped = match ch {
-            'أ' | 'إ' | 'آ' | '\u{0671}' => 'ا',
-            'ة' => 'ه',
-            'ى' => 'ي',
-            other => other,
-        };
-        for lc in mapped.to_lowercase() {
-            out.push(lc);
-        }
-    }
-    out
 }
 
 fn strip_al_key(key: &str) -> &str {
@@ -1201,7 +1177,7 @@ fn build_field_from_tokens(tokens: &[(String, String)]) -> Option<FieldSpec> {
     };
 
     Some(FieldSpec {
-        name: sanitize_snake_ident(&field_name),
+        name: sanitize_field_ident(&field_name),
         field_type: final_type,
         required: final_required,
         constraints: final_constraints,
@@ -1217,7 +1193,11 @@ fn resolve_compound_or_single_field(
         if let Some((name, ftype, constraints, required)) = dictionary_field_lookup(stem) {
             return (name.to_string(), ftype, constraints, required);
         }
-        let translit = transliterate_to_snake(strip_al_raw(raw));
+        if let Some(ent_name) = dictionary_entity_lookup(stem) {
+            let (ftype, constraints, required) = infer_type_from_identifier(ent_name);
+            return (ent_name.to_string(), ftype, constraints, required);
+        }
+        let translit = transliterate_to_snake_with_prefix(strip_al_raw(raw), "field");
         let (ftype, constraints, required) = infer_type_from_identifier(&translit);
         return (translit, ftype, constraints, required);
     }
@@ -2240,137 +2220,12 @@ fn strip_al_raw(raw: &str) -> &str {
     raw
 }
 
-fn transliterate_to_snake(raw: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.chars() {
-        match ch {
-            'a'..='z' | '0'..='9' | '_' => out.push(ch),
-            'A'..='Z' => {
-                if !out.is_empty() && !out.ends_with('_') {
-                    out.push('_');
-                }
-                out.push(ch.to_ascii_lowercase());
-            }
-            'ا' | 'أ' | 'إ' | 'آ' | '\u{0671}' | 'ى' => out.push('a'),
-            'ب' => out.push('b'),
-            'ت' | 'ط' => out.push('t'),
-            'ث' => out.push_str("th"),
-            'ج' => out.push('j'),
-            'ح' | 'ه' => out.push('h'),
-            'خ' => out.push_str("kh"),
-            'د' | 'ض' => out.push('d'),
-            'ذ' => out.push_str("dh"),
-            'ر' => out.push('r'),
-            'ز' | 'ظ' => out.push('z'),
-            'س' | 'ص' => out.push('s'),
-            'ش' => out.push_str("sh"),
-            'ع' => out.push('a'),
-            'غ' => out.push_str("gh"),
-            'ف' => out.push('f'),
-            'ق' => out.push('q'),
-            'ك' => out.push('k'),
-            'ل' => out.push('l'),
-            'م' => out.push('m'),
-            'ن' => out.push('n'),
-            'ة' => out.push('a'),
-            'و' | 'ؤ' => out.push('w'),
-            'ي' | 'ئ' => out.push('y'),
-            _ => {}
-        }
-    }
-    sanitize_snake_ident(&out)
-}
-
 fn sanitize_snake_ident(raw: &str) -> String {
-    let mut collapsed = String::new();
-    let mut prev_underscore = true;
-
-    for ch in raw.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
-            collapsed.push(lower);
-            prev_underscore = false;
-        } else if lower == '_' && !prev_underscore {
-            collapsed.push('_');
-            prev_underscore = true;
-        }
-    }
-
-    let trimmed = collapsed.trim_matches('_').to_string();
-    let mut ident = if trimmed.is_empty() {
-        "item".to_string()
-    } else if trimmed
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit())
-    {
-        format!("item_{trimmed}")
-    } else {
-        trimmed
-    };
-
-    if ident == "type" {
-        ident = "kind".to_string();
-    } else if is_rust_keyword(&ident) || ident == "Self" {
-        ident.push_str("_val");
-    }
-
-    ident
+    rules_sanitize_snake_ident(raw, "item")
 }
 
-fn sanitize_pascal_ident(raw: &str) -> String {
-    let mut out = String::new();
-    let mut capitalize_next = true;
-
-    for ch in raw.chars() {
-        if ch == '_' || ch == '-' || ch.is_whitespace() {
-            capitalize_next = true;
-            continue;
-        }
-        if ch.is_ascii_alphanumeric() {
-            if out.is_empty() && ch.is_ascii_digit() {
-                out.push_str("Item");
-            }
-            if capitalize_next {
-                out.push(ch.to_ascii_uppercase());
-                capitalize_next = false;
-            } else {
-                out.push(ch);
-            }
-        }
-    }
-
-    if out.is_empty() {
-        out = "RecordItem".to_string();
-    }
-    if out
-        .chars()
-        .next()
-        .is_some_and(|c| !c.is_ascii_uppercase())
-    {
-        let mut fixed = String::from("Item");
-        fixed.push_str(&out);
-        out = fixed;
-    }
-    if is_rust_keyword(&out) {
-        out.push_str("Item");
-    }
-    out
-}
-
-fn pascal_to_snake(pascal: &str) -> String {
-    let mut out = String::new();
-    for (idx, ch) in pascal.chars().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if idx > 0 {
-                out.push('_');
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    sanitize_snake_ident(&out)
+fn sanitize_field_ident(raw: &str) -> String {
+    rules_sanitize_snake_ident(raw, "field")
 }
 
 #[cfg(test)]

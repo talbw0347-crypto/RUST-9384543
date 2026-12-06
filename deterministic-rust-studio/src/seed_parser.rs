@@ -11,7 +11,7 @@ use crate::schema::{
     BlueprintSpec, ColorPalette, EntityKind, EntitySpec, FieldConstraints, FieldSpec, FieldType,
     LayoutRegion, UiLayoutSpec,
 };
-use crate::validator::{is_valid_pascal_ident, is_valid_snake_ident};
+use crate::rules::{is_valid_pascal_ident, is_valid_snake_ident};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SeedReport {

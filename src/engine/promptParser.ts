@@ -13,7 +13,17 @@ import {
   parseFieldType,
   toRustType,
 } from './types';
-import { isRustKeyword, validateBlueprint } from './validator';
+import { RepairReport, normalizeAndRepairBlueprint } from './normalizer';
+import {
+  normalizeArabicSurface,
+  pascalToSnake,
+  sanitizePascalIdent,
+  sanitizeSnakeIdent,
+  semanticKey,
+  transliterateToSnake,
+  transliterateToSnakeWithPrefix,
+} from './rules';
+import { validateBlueprint } from './validator';
 
 const MAX_PROMPT_BYTES = 1_048_576;
 
@@ -254,23 +264,6 @@ function defaultConstraints(): FieldConstraints {
     range_min: null,
     range_max: null,
   };
-}
-
-function isDiacriticOrTatweel(ch: string): boolean {
-  const code = ch.codePointAt(0) ?? 0;
-  return (code >= 0x064b && code <= 0x065f) || code === 0x0670 || code === 0x0640;
-}
-
-function semanticKey(word: string): string {
-  let out = '';
-  for (const ch of word) {
-    let mapped = ch;
-    if (ch === 'أ' || ch === 'إ' || ch === 'آ' || ch === '\u0671') mapped = 'ا';
-    else if (ch === 'ة') mapped = 'ه';
-    else if (ch === 'ى') mapped = 'ي';
-    out += mapped.toLowerCase();
-  }
-  return out;
 }
 
 function stripAlRaw(raw: string): string {
@@ -531,20 +524,7 @@ function pushSplitWord(word: string, out: Token[]): void {
 }
 
 function tokenizePrompt(prompt: string): Token[] {
-  let normalized = '';
-  for (const ch of prompt) {
-    if (isDiacriticOrTatweel(ch)) continue;
-    const cp = ch.codePointAt(0) ?? 0;
-    if (ch === 'أ' || ch === 'إ' || ch === 'آ' || ch === '\u0671') {
-      normalized += 'ا';
-    } else if (cp >= 0x0660 && cp <= 0x0669) {
-      normalized += String.fromCodePoint(48 + (cp - 0x0660));
-    } else if (cp >= 0x06f0 && cp <= 0x06f9) {
-      normalized += String.fromCodePoint(48 + (cp - 0x06f0));
-    } else {
-      normalized += ch;
-    }
-  }
+  const normalized = normalizeArabicSurface(prompt);
 
   const tokens: Token[] = [];
   let current = '';
@@ -586,124 +566,6 @@ function tokenizePrompt(prompt: string): Token[] {
     pushSplitWord(current, tokens);
   }
   return tokens;
-}
-
-function sanitizeSnakeIdent(raw: string): string {
-  let collapsed = '';
-  let prevUnderscore = true;
-  for (const ch of raw) {
-    const lower = ch.toLowerCase();
-    if ((lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')) {
-      collapsed += lower;
-      prevUnderscore = false;
-    } else if (lower === '_' && !prevUnderscore) {
-      collapsed += '_';
-      prevUnderscore = true;
-    }
-  }
-  const trimmed = collapsed.replace(/^_+|_+$/g, '');
-  let ident = !trimmed
-    ? 'item'
-    : /^[0-9]/.test(trimmed)
-      ? `item_${trimmed}`
-      : trimmed;
-
-  if (ident === 'type') ident = 'kind';
-  else if (isRustKeyword(ident) || ident === 'Self') ident = `${ident}_val`;
-  return ident;
-}
-
-function sanitizePascalIdent(raw: string): string {
-  let out = '';
-  let capNext = true;
-  for (const ch of raw) {
-    if (ch === '_' || ch === '-' || /\s/.test(ch)) {
-      capNext = true;
-      continue;
-    }
-    if (/[a-zA-Z0-9]/.test(ch)) {
-      if (!out && /[0-9]/.test(ch)) {
-        out += 'Item';
-      }
-      if (capNext) {
-        out += ch.toUpperCase();
-        capNext = false;
-      } else {
-        out += ch;
-      }
-    }
-  }
-  if (!out) out = 'RecordItem';
-  if (!/^[A-Z]/.test(out)) out = `Item${out}`;
-  if (isRustKeyword(out)) out = `${out}Item`;
-  return out;
-}
-
-function pascalToSnake(pascal: string): string {
-  let out = '';
-  for (let i = 0; i < pascal.length; i += 1) {
-    const ch = pascal[i];
-    if (ch >= 'A' && ch <= 'Z') {
-      if (i > 0) out += '_';
-      out += ch.toLowerCase();
-    } else {
-      out += ch;
-    }
-  }
-  return sanitizeSnakeIdent(out);
-}
-
-function transliterateToSnake(raw: string): string {
-  const map: Record<string, string> = {
-    ا: 'a',
-    أ: 'a',
-    إ: 'a',
-    آ: 'a',
-    '\u0671': 'a',
-    ى: 'a',
-    ب: 'b',
-    ت: 't',
-    ط: 't',
-    ث: 'th',
-    ج: 'j',
-    ح: 'h',
-    ه: 'h',
-    خ: 'kh',
-    د: 'd',
-    ض: 'd',
-    ذ: 'dh',
-    ر: 'r',
-    ز: 'z',
-    ظ: 'z',
-    س: 's',
-    ص: 's',
-    ش: 'sh',
-    ع: 'a',
-    غ: 'gh',
-    ف: 'f',
-    ق: 'q',
-    ك: 'k',
-    ل: 'l',
-    م: 'm',
-    ن: 'n',
-    ة: 'a',
-    و: 'w',
-    ؤ: 'w',
-    ي: 'y',
-    ئ: 'y',
-  };
-  let out = '';
-  for (const ch of raw) {
-    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch === '_') {
-      out += ch;
-    } else if (ch >= 'A' && ch <= 'Z') {
-      if (out && !out.endsWith('_')) out += '_';
-      out += ch.toLowerCase();
-    } else if (map[ch]) {
-      out += map[ch];
-    }
-  }
-  return sanitizeSnakeIdent(out);
 }
 
 function dictionaryDomainLookup(stem: string): string | null {
@@ -1163,11 +1025,20 @@ function buildFieldFromTokens(tokens: Array<[string, string]>): FieldSpec | null
       constraints = { ...entry.constraints };
       required = entry.required;
     } else {
-      fieldName = transliterateToSnake(stripAlRaw(raw));
-      const inferred = inferTypeFromIdentifier(fieldName);
-      inferredType = inferred.fieldType;
-      constraints = inferred.constraints;
-      required = inferred.required;
+      const entRef = dictionaryEntityLookup(stem);
+      if (entRef) {
+        fieldName = entRef;
+        const inferred = inferTypeFromIdentifier(fieldName);
+        inferredType = inferred.fieldType;
+        constraints = inferred.constraints;
+        required = inferred.required;
+      } else {
+        fieldName = transliterateToSnakeWithPrefix(stripAlRaw(raw), 'field');
+        const inferred = inferTypeFromIdentifier(fieldName);
+        inferredType = inferred.fieldType;
+        constraints = inferred.constraints;
+        required = inferred.required;
+      }
     }
   } else {
     const direct = dictionaryFieldLookup(joinedStems);
@@ -1271,7 +1142,7 @@ function buildFieldFromTokens(tokens: Array<[string, string]>): FieldSpec | null
   const finalRequired = parsedFinal.kind === 'Option' ? false : required;
 
   return {
-    name: sanitizeSnakeIdent(fieldName),
+    name: sanitizeSnakeIdent(fieldName, 'field'),
     field_type: finalType,
     required: finalRequired,
     constraints,
@@ -1534,6 +1405,7 @@ function buildConfiguredUi(
 export interface PromptParseResult {
   spec: BlueprintSpec;
   report: ValidationReport;
+  repairReport?: RepairReport;
 }
 
 export function parsePromptToBlueprint(prompt: string): PromptParseResult {
@@ -2090,7 +1962,7 @@ export function parsePromptToBlueprint(prompt: string): PromptParseResult {
     }
   }
 
-  const spec: BlueprintSpec = {
+  const rawSpec: BlueprintSpec = {
     project: {
       name: projectName,
       version: '0.1.0',
@@ -2111,6 +1983,7 @@ export function parsePromptToBlueprint(prompt: string): PromptParseResult {
     },
     entities,
     operations,
+    relations: [],
     seed_sources: {
       rust_files: [],
       schema_files: [],
@@ -2126,6 +1999,7 @@ export function parsePromptToBlueprint(prompt: string): PromptParseResult {
     },
   };
 
-  const report = validateBlueprint(spec, language);
-  return { spec, report };
+  const normalized = normalizeAndRepairBlueprint(rawSpec, language);
+  const report = validateBlueprint(normalized.spec, language);
+  return { spec: normalized.spec, report, repairReport: normalized.report };
 }

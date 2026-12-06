@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use deterministic_rust_studio::error::StudioError;
 use deterministic_rust_studio::generator::{generate_project, generate_project_with_lang};
 use deterministic_rust_studio::i18n::Lang;
+use deterministic_rust_studio::normalizer::normalize_and_repair_blueprint;
 use deterministic_rust_studio::prompt_parser::parse_prompt_to_blueprint;
 use deterministic_rust_studio::schema::{
     load_blueprint_from_file, save_blueprint_to_file, Archetype, ArchitectureStyle, BlueprintSpec,
-    EntityKind, EntitySpec, FieldConstraints, FieldSpec, FieldType, LayoutRegion,
+    DeletePolicy, EntityKind, EntitySpec, FieldConstraints, FieldSpec, FieldType, LayoutRegion,
+    RelationEffectKind, RelationSpec,
 };
 use deterministic_rust_studio::seed_parser::{
     extract_entities_from_rust_str, extract_entities_from_schema_str,
@@ -652,6 +654,416 @@ fn regeneration_preserves_user_ui_blocks_across_html_css_and_js() -> Result<(), 
     assert!(new_html.contains("data-op=\"verify_entry\""));
     assert!(new_css.contains("#custom-offline-banner { border: 2px dashed var(--color-primary); }"));
     assert!(new_js.contains("var _customOfflineHook = 'preserved_ui_hook';"));
+
+    Ok(())
+}
+
+#[test]
+fn normalizer_repairs_digits_duplicates_flattens_and_keeps_strict_errors(
+) -> Result<(), Box<dyn Error>> {
+    let mut spec = BlueprintSpec::template();
+    spec.project.name = "99_app_متجر".to_string();
+    spec.entities = vec![EntitySpec {
+        name: "123_ItemBox".to_string(),
+        kind: EntityKind::Struct,
+        description: "Test entity".to_string(),
+        fields: vec![
+            FieldSpec {
+                name: "1st_code".to_string(),
+                field_type: FieldType::Option(Box::new(FieldType::Option(Box::new(
+                    FieldType::String,
+                )))),
+                required: true,
+                constraints: FieldConstraints::default(),
+            },
+            FieldSpec {
+                name: "title".to_string(),
+                field_type: FieldType::String,
+                required: true,
+                constraints: FieldConstraints::default(),
+            },
+            FieldSpec {
+                name: "title".to_string(),
+                field_type: FieldType::String,
+                required: true,
+                constraints: FieldConstraints::default(),
+            },
+        ],
+        variants: Vec::new(),
+    }];
+    spec.operations.clear();
+
+    let report = normalize_and_repair_blueprint(&mut spec, Lang::En);
+    assert!(report.repaired_count >= 3);
+    assert!(spec.project.name.starts_with("item_99"));
+    assert_eq!(spec.entities[0].name, "Item123ItemBox");
+    assert_eq!(spec.entities[0].fields[0].name, "field_1st_code");
+    assert_eq!(
+        spec.entities[0].fields[0].field_type,
+        FieldType::Option(Box::new(FieldType::String))
+    );
+    assert_eq!(spec.entities[0].fields[2].name, "title_2");
+    assert!(report
+        .notices
+        .iter()
+        .any(|n| n.code == "R002" && n.semantic_impact));
+    assert!(report.notices.iter().any(|n| n.code == "R006"));
+    validate_blueprint(&spec)?;
+
+    let mut unsafe_spec = BlueprintSpec::template();
+    unsafe_spec.project.name = "unsafe".to_string();
+    normalize_and_repair_blueprint(&mut unsafe_spec, Lang::En);
+    match validate_blueprint(&unsafe_spec) {
+        Err(StudioError::ValidationFailed(issues)) => {
+            assert!(issues.iter().any(|i| i.code == "E001"));
+        }
+        other => return Err(format!("expected E001 for 'unsafe', got {other:?}").into()),
+    }
+
+    let mut net_spec = BlueprintSpec::template();
+    net_spec.red_line_rules.allowed_dependencies = vec!["reqwest".to_string()];
+    normalize_and_repair_blueprint(&mut net_spec, Lang::En);
+    match validate_blueprint(&net_spec) {
+        Err(StudioError::ValidationFailed(issues)) => {
+            assert!(issues.iter().any(|i| i.code == "E005" || i.code == "E006"));
+        }
+        other => return Err(format!("expected E005/E006 for reqwest, got {other:?}").into()),
+    }
+
+    let mut bad_range = BlueprintSpec::template();
+    bad_range.entities[0].fields[1].constraints.range_min = Some(500.0);
+    bad_range.entities[0].fields[1].constraints.range_max = Some(10.0);
+    normalize_and_repair_blueprint(&mut bad_range, Lang::En);
+    match validate_blueprint(&bad_range) {
+        Err(StudioError::ValidationFailed(issues)) => {
+            assert!(issues.iter().any(|i| i.code == "E016"));
+        }
+        other => return Err(format!("expected E016 for inverted range, got {other:?}").into()),
+    }
+
+    Ok(())
+}
+
+#[test]
+fn relations_emit_rust_helpers_and_interactive_ui_select_delete_guards(
+) -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("relations_gen")?;
+    let mut spec = BlueprintSpec::template();
+    spec.entities = vec![
+        EntitySpec {
+            name: "Room".to_string(),
+            kind: EntityKind::Struct,
+            description: "Meeting room".to_string(),
+            fields: vec![
+                FieldSpec {
+                    name: "room_name".to_string(),
+                    field_type: FieldType::String,
+                    required: true,
+                    constraints: FieldConstraints {
+                        non_empty: true,
+                        ..FieldConstraints::default()
+                    },
+                },
+                FieldSpec {
+                    name: "available_seats".to_string(),
+                    field_type: FieldType::U64,
+                    required: true,
+                    constraints: FieldConstraints::default(),
+                },
+            ],
+            variants: Vec::new(),
+        },
+        EntitySpec {
+            name: "Booking".to_string(),
+            kind: EntityKind::Struct,
+            description: "Room booking".to_string(),
+            fields: vec![
+                FieldSpec {
+                    name: "room_name".to_string(),
+                    field_type: FieldType::String,
+                    required: true,
+                    constraints: FieldConstraints {
+                        non_empty: true,
+                        ..FieldConstraints::default()
+                    },
+                },
+                FieldSpec {
+                    name: "seats".to_string(),
+                    field_type: FieldType::U64,
+                    required: true,
+                    constraints: FieldConstraints {
+                        range_min: Some(1.0),
+                        range_max: Some(100.0),
+                        ..FieldConstraints::default()
+                    },
+                },
+            ],
+            variants: Vec::new(),
+        },
+    ];
+    spec.operations = vec![deterministic_rust_studio::schema::OperationSpec {
+        name: "create_booking".to_string(),
+        description: "Reserve seats".to_string(),
+        input_entity: Some("Booking".to_string()),
+        params: Vec::new(),
+        output_type: "String".to_string(),
+        error_variant: "BookingError".to_string(),
+        preconditions: Vec::new(),
+        postconditions: Vec::new(),
+    }];
+    spec.relations = vec![RelationSpec {
+        name: "booking_room".to_string(),
+        source_entity: "Booking".to_string(),
+        source_field: "room_name".to_string(),
+        target_entity: "Room".to_string(),
+        target_field: "room_name".to_string(),
+        on_delete: DeletePolicy::Restrict,
+        effect: RelationEffectKind::DecrementTarget,
+        source_delta_field: Some("seats".to_string()),
+        target_value_field: Some("available_seats".to_string()),
+    }];
+
+    generate_project(&spec, temp.path())?;
+
+    let models_rs = fs::read_to_string(temp.path().join("src/models.rs"))?;
+    let operations_rs = fs::read_to_string(temp.path().join("src/operations.rs"))?;
+    let main_rs = fs::read_to_string(temp.path().join("src/main.rs"))?;
+    let html = fs::read_to_string(temp.path().join("ui/index.html"))?;
+    let js = fs::read_to_string(temp.path().join("ui/app.js"))?;
+
+    assert!(!models_rs.contains("#[allow(dead_code)]"));
+    assert!(models_rs.contains("pub fn validate_rel_booking_room"));
+    assert!(models_rs.contains("pub fn apply_rel_booking_room"));
+    assert!(models_rs.contains("pub fn reverse_rel_booking_room"));
+    assert!(models_rs.contains("pub fn check_delete_booking_room"));
+    assert!(models_rs.contains("pub struct DomainStore"));
+    assert!(models_rs.contains("pub fn apply_delete_room"));
+
+    assert!(operations_rs.contains("pub fn create_booking_record"));
+    assert!(operations_rs.contains("pub fn update_booking_record"));
+    assert!(operations_rs.contains("pub fn delete_booking_record"));
+    assert!(operations_rs.contains("pub fn create_booking_in_store"));
+
+    assert!(main_rs.contains("--verify-relations"));
+    assert!(!main_rs.contains("#[allow(dead_code)]"));
+
+    assert!(html.contains("relation-select"));
+    assert!(html.contains("data-relation-target=\"Room\""));
+
+    assert!(js.contains("const RELATIONS = ["));
+    assert!(js.contains("\"name\":\"booking_room\""));
+    assert!(js.contains("applyRelationSideEffects"));
+    assert!(js.contains("syncRelationSelects"));
+    assert!(js.contains("applyOrderInventorySideEffects"));
+    assert!(js.contains("parseVecItems"));
+
+    let check_out = Command::new("cargo")
+        .arg("check")
+        .arg("--offline")
+        .arg("--manifest-path")
+        .arg(temp.path().join("Cargo.toml"))
+        .output()?;
+    assert!(
+        check_out.status.success(),
+        "relation-wired project failed cargo check:\n{}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    Ok(())
+}
+
+#[test]
+fn validator_rejects_cascade_cycles_e048_and_type_mismatch_e049() -> Result<(), Box<dyn Error>> {
+    let mut self_cycle = BlueprintSpec::template();
+    self_cycle.entities = vec![EntitySpec {
+        name: "Category".to_string(),
+        kind: EntityKind::Struct,
+        description: "Node".to_string(),
+        fields: vec![
+            FieldSpec {
+                name: "code".to_string(),
+                field_type: FieldType::String,
+                required: true,
+                constraints: FieldConstraints::default(),
+            },
+            FieldSpec {
+                name: "parent_code".to_string(),
+                field_type: FieldType::Option(Box::new(FieldType::String)),
+                required: false,
+                constraints: FieldConstraints::default(),
+            },
+        ],
+        variants: Vec::new(),
+    }];
+    self_cycle.operations.clear();
+    self_cycle.relations = vec![RelationSpec {
+        name: "self_parent".to_string(),
+        source_entity: "Category".to_string(),
+        source_field: "parent_code".to_string(),
+        target_entity: "Category".to_string(),
+        target_field: "code".to_string(),
+        on_delete: DeletePolicy::Cascade,
+        effect: RelationEffectKind::ReferenceOnly,
+        source_delta_field: None,
+        target_value_field: None,
+    }];
+
+    match validate_blueprint(&self_cycle) {
+        Err(StudioError::ValidationFailed(issues)) => {
+            assert!(issues.iter().any(|i| i.code == "E048"));
+        }
+        other => return Err(format!("expected E048 self cycle, got {other:?}").into()),
+    }
+
+    let mut two_hop = BlueprintSpec::template();
+    two_hop.entities = vec![
+        EntitySpec {
+            name: "NodeA".to_string(),
+            kind: EntityKind::Struct,
+            description: "A".to_string(),
+            fields: vec![
+                FieldSpec {
+                    name: "id".to_string(),
+                    field_type: FieldType::U64,
+                    required: true,
+                    constraints: FieldConstraints::default(),
+                },
+                FieldSpec {
+                    name: "b_id".to_string(),
+                    field_type: FieldType::U64,
+                    required: true,
+                    constraints: FieldConstraints::default(),
+                },
+            ],
+            variants: Vec::new(),
+        },
+        EntitySpec {
+            name: "NodeB".to_string(),
+            kind: EntityKind::Struct,
+            description: "B".to_string(),
+            fields: vec![
+                FieldSpec {
+                    name: "id".to_string(),
+                    field_type: FieldType::U64,
+                    required: true,
+                    constraints: FieldConstraints::default(),
+                },
+                FieldSpec {
+                    name: "a_id".to_string(),
+                    field_type: FieldType::U64,
+                    required: true,
+                    constraints: FieldConstraints::default(),
+                },
+            ],
+            variants: Vec::new(),
+        },
+    ];
+    two_hop.operations.clear();
+    two_hop.relations = vec![
+        RelationSpec {
+            name: "a_to_b".to_string(),
+            source_entity: "NodeA".to_string(),
+            source_field: "b_id".to_string(),
+            target_entity: "NodeB".to_string(),
+            target_field: "id".to_string(),
+            on_delete: DeletePolicy::Cascade,
+            effect: RelationEffectKind::ReferenceOnly,
+            source_delta_field: None,
+            target_value_field: None,
+        },
+        RelationSpec {
+            name: "b_to_a".to_string(),
+            source_entity: "NodeB".to_string(),
+            source_field: "a_id".to_string(),
+            target_entity: "NodeA".to_string(),
+            target_field: "id".to_string(),
+            on_delete: DeletePolicy::Cascade,
+            effect: RelationEffectKind::ReferenceOnly,
+            source_delta_field: None,
+            target_value_field: None,
+        },
+    ];
+
+    match validate_blueprint(&two_hop) {
+        Err(StudioError::ValidationFailed(issues)) => {
+            assert!(issues.iter().any(|i| i.code == "E048"));
+        }
+        other => return Err(format!("expected E048 2-hop cycle, got {other:?}").into()),
+    }
+
+    let mut mismatch = BlueprintSpec::template();
+    mismatch.entities = vec![
+        EntitySpec {
+            name: "ItemParent".to_string(),
+            kind: EntityKind::Struct,
+            description: "Parent".to_string(),
+            fields: vec![FieldSpec {
+                name: "id".to_string(),
+                field_type: FieldType::U64,
+                required: true,
+                constraints: FieldConstraints::default(),
+            }],
+            variants: Vec::new(),
+        },
+        EntitySpec {
+            name: "ItemChild".to_string(),
+            kind: EntityKind::Struct,
+            description: "Child".to_string(),
+            fields: vec![FieldSpec {
+                name: "parent_tags".to_string(),
+                field_type: FieldType::Vec(Box::new(FieldType::String)),
+                required: true,
+                constraints: FieldConstraints::default(),
+            }],
+            variants: Vec::new(),
+        },
+    ];
+    mismatch.operations.clear();
+    mismatch.relations = vec![RelationSpec {
+        name: "bad_vec_rel".to_string(),
+        source_entity: "ItemChild".to_string(),
+        source_field: "parent_tags".to_string(),
+        target_entity: "ItemParent".to_string(),
+        target_field: "id".to_string(),
+        on_delete: DeletePolicy::Restrict,
+        effect: RelationEffectKind::ReferenceOnly,
+        source_delta_field: None,
+        target_value_field: None,
+    }];
+
+    match validate_blueprint(&mismatch) {
+        Err(StudioError::ValidationFailed(issues)) => {
+            assert!(issues.iter().any(|i| i.code == "E049"));
+        }
+        other => return Err(format!("expected E049 for Vec relation key, got {other:?}").into()),
+    }
+
+    Ok(())
+}
+
+#[test]
+fn vec_fields_render_text_inputs_and_array_js_handlers() -> Result<(), Box<dyn Error>> {
+    let temp = TempDirGuard::new("vec_fields_ui")?;
+    let mut spec = BlueprintSpec::template();
+    spec.entities[0].fields.push(FieldSpec {
+        name: "scores".to_string(),
+        field_type: FieldType::Vec(Box::new(FieldType::U64)),
+        required: true,
+        constraints: FieldConstraints {
+            min_len: Some(2),
+            max_len: Some(5),
+            non_empty: true,
+            ..FieldConstraints::default()
+        },
+    });
+
+    generate_project(&spec, temp.path())?;
+    let html = fs::read_to_string(temp.path().join("ui/index.html"))?;
+    let js = fs::read_to_string(temp.path().join("ui/app.js"))?;
+
+    assert!(html.contains("name=\"scores\" type=\"text\""));
+    assert!(js.contains("parseVecItems"));
+    assert!(js.contains("item count < "));
 
     Ok(())
 }

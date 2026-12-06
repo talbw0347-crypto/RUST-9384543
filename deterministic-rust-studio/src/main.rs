@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use deterministic_rust_studio::error::StudioError;
 use deterministic_rust_studio::generator::generate_project_with_lang;
 use deterministic_rust_studio::i18n::Lang;
+use deterministic_rust_studio::normalizer::normalize_and_repair_blueprint;
 use deterministic_rust_studio::prompt_parser::parse_prompt_to_blueprint;
 use deterministic_rust_studio::schema::{
     load_blueprint_from_file, save_blueprint_to_file, Archetype, ArchitectureStyle, BlueprintSpec,
@@ -198,24 +199,30 @@ fn cmd_validate(args: &[String], lang: Lang, lang_explicit: bool) -> Result<(), 
         spec.project.language
     };
     let seed_report = hydrate_blueprint_with_seeds(&mut spec, &base_dir)?;
+    let repair_report = normalize_and_repair_blueprint(&mut spec, active_lang);
+    for notice in &repair_report.notices {
+        eprintln!("  [{}] {}: {}", notice.code, notice.field, notice.message);
+    }
     let report = validate_blueprint_with_lang(&spec, active_lang)?;
 
     if active_lang == Lang::Ar {
         println!(
-            "المخطط '{}' صالح وجاهز (الكيانات={}، العمليات={}، البذور المضافة={}، استخراج الواجهة={}).",
+            "المخطط '{}' صالح وجاهز (الكيانات={}، العمليات={}، البذور المضافة={}، الإصلاحات التلقائية={}، استخراج الواجهة={}).",
             spec.project.name,
             spec.entities.len(),
             spec.operations.len(),
             seed_report.entities_added,
+            repair_report.repaired_count,
             seed_report.ui_extracted
         );
     } else {
         println!(
-            "Blueprint '{}' is VALID (entities={}, operations={}, seeds_added={}, ui_extracted={}).",
+            "Blueprint '{}' is VALID (entities={}, operations={}, seeds_added={}, auto_repairs={}, ui_extracted={}).",
             spec.project.name,
             spec.entities.len(),
             spec.operations.len(),
             seed_report.entities_added,
+            repair_report.repaired_count,
             seed_report.ui_extracted
         );
     }
@@ -239,6 +246,10 @@ fn cmd_generate(args: &[String], lang: Lang, lang_explicit: bool) -> Result<(), 
         spec.project.language
     };
     let seed_report = hydrate_blueprint_with_seeds(&mut spec, &base_dir)?;
+    let repair_report = normalize_and_repair_blueprint(&mut spec, active_lang);
+    for notice in &repair_report.notices {
+        eprintln!("  [{}] {}: {}", notice.code, notice.field, notice.message);
+    }
     let validation = validate_blueprint_with_lang(&spec, active_lang)?;
     for w in validation.warnings() {
         eprintln!("  {}", w.localized(active_lang));
@@ -303,6 +314,15 @@ fn cmd_extract_seed(args: &[String], lang: Lang) -> Result<(), StudioError> {
         let bytes = read_bounded_bytes(p, max_bytes)?;
         let ui = extract_layout_from_image_bytes(&bytes, &spec.project.name, max_items)?;
         spec.ui_layout_spec = Some(ui);
+    }
+
+    let repair_report = normalize_and_repair_blueprint(&mut spec, lang);
+    for notice in &repair_report.notices {
+        eprintln!("  [{}] {}: {}", notice.code, notice.field, notice.message);
+    }
+    let validation = validate_blueprint_with_lang(&spec, lang)?;
+    for w in validation.warnings() {
+        eprintln!("  {}", w.localized(lang));
     }
 
     save_blueprint_to_file(&spec, &out_path)?;
@@ -784,6 +804,10 @@ fn cmd_wizard(args: &[String], initial_lang: Lang, lang_explicit: bool) -> Resul
         spec.ui_layout_spec = None;
     }
 
+    let repair_report = normalize_and_repair_blueprint(&mut spec, active_lang);
+    for notice in &repair_report.notices {
+        eprintln!("  [{}] {}: {}", notice.code, notice.field, notice.message);
+    }
     validate_blueprint_with_lang(&spec, active_lang)?;
     save_blueprint_to_file(&spec, &out_path)?;
     if active_lang == Lang::Ar {

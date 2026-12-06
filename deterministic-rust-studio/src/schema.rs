@@ -20,6 +20,8 @@ pub struct BlueprintSpec {
     #[serde(default)]
     pub operations: Vec<OperationSpec>,
     #[serde(default)]
+    pub relations: Vec<RelationSpec>,
+    #[serde(default)]
     pub seed_sources: SeedSourcesSpec,
     #[serde(default)]
     pub ui_layout_spec: Option<UiLayoutSpec>,
@@ -237,6 +239,47 @@ impl FieldType {
     pub fn is_option(&self) -> bool {
         matches!(self, Self::Option(_))
     }
+
+    pub fn nesting_depth(&self) -> usize {
+        match self {
+            Self::Option(inner) | Self::Vec(inner) => 1 + inner.nesting_depth(),
+            _ => 0,
+        }
+    }
+
+    pub fn innermost_base(&self) -> Self {
+        match self {
+            Self::Option(inner) | Self::Vec(inner) => inner.innermost_base(),
+            other => other.clone(),
+        }
+    }
+
+    pub fn flatten_safe(&self, max_depth: usize) -> (Self, bool) {
+        match self {
+            Self::Option(inner) => {
+                let (flat_inner, inner_changed) = inner.flatten_safe(max_depth);
+                if matches!(flat_inner, Self::Option(_)) {
+                    return (flat_inner, true);
+                }
+                let depth = 1 + flat_inner.nesting_depth();
+                if depth > max_depth {
+                    let capped = Self::Option(Box::new(flat_inner.innermost_base()));
+                    return (capped, true);
+                }
+                (Self::Option(Box::new(flat_inner)), inner_changed)
+            }
+            Self::Vec(inner) => {
+                let (flat_inner, inner_changed) = inner.flatten_safe(max_depth);
+                let depth = 1 + flat_inner.nesting_depth();
+                if depth > max_depth {
+                    let capped = Self::Vec(Box::new(flat_inner.innermost_base()));
+                    return (capped, true);
+                }
+                (Self::Vec(Box::new(flat_inner)), inner_changed)
+            }
+            other => (other.clone(), false),
+        }
+    }
 }
 
 impl fmt::Display for FieldType {
@@ -286,6 +329,42 @@ pub struct OperationSpec {
 pub struct ParamSpec {
     pub name: String,
     pub param_type: FieldType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletePolicy {
+    #[default]
+    Restrict,
+    Nullify,
+    Cascade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationEffectKind {
+    #[default]
+    ReferenceOnly,
+    DecrementTarget,
+    IncrementTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationSpec {
+    pub name: String,
+    pub source_entity: String,
+    pub source_field: String,
+    pub target_entity: String,
+    #[serde(default = "default_target_field")]
+    pub target_field: String,
+    #[serde(default)]
+    pub on_delete: DeletePolicy,
+    #[serde(default)]
+    pub effect: RelationEffectKind,
+    #[serde(default)]
+    pub source_delta_field: Option<String>,
+    #[serde(default)]
+    pub target_value_field: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -461,6 +540,7 @@ impl BlueprintSpec {
                 ],
                 postconditions: vec!["returns normalized entry_id string".to_string()],
             }],
+            relations: Vec::new(),
             seed_sources: SeedSourcesSpec::default(),
             ui_layout_spec: Some(UiLayoutSpec {
                 enabled: true,
@@ -635,4 +715,8 @@ fn default_user_start() -> String {
 
 fn default_user_end() -> String {
     "// [USER-CODE-END:".to_string()
+}
+
+fn default_target_field() -> String {
+    "name".to_string()
 }

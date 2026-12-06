@@ -52,6 +52,21 @@ export interface ParamSpec {
   param_type: string;
 }
 
+export type DeletePolicy = 'restrict' | 'nullify' | 'cascade';
+export type RelationEffectKind = 'reference_only' | 'decrement_target' | 'increment_target';
+
+export interface RelationSpec {
+  name: string;
+  source_entity: string;
+  source_field: string;
+  target_entity: string;
+  target_field: string;
+  on_delete: DeletePolicy;
+  effect: RelationEffectKind;
+  source_delta_field: string | null;
+  target_value_field: string | null;
+}
+
 export interface OperationSpec {
   name: string;
   description: string;
@@ -116,9 +131,24 @@ export interface BlueprintSpec {
   red_line_rules: RedLineRules;
   entities: EntitySpec[];
   operations: OperationSpec[];
+  relations?: RelationSpec[];
   seed_sources: SeedSourcesSpec;
   ui_layout_spec: UiLayoutSpec | null;
   file_protection: FileProtectionSpec;
+}
+
+export interface RepairNotice {
+  code: string;
+  field: string;
+  original: string;
+  repaired: string;
+  message: string;
+  semantic_impact: boolean;
+}
+
+export interface RepairReport {
+  repaired_count: number;
+  notices: RepairNotice[];
 }
 
 export interface ValidationIssue {
@@ -143,6 +173,7 @@ export interface GenerationResult {
   files: GeneratedFile[];
   totalPreservedBlocks: number;
   report: ValidationReport;
+  repairReport?: RepairReport;
 }
 
 export type ParsedFieldType =
@@ -241,6 +272,87 @@ export function isStringLikeType(ft: ParsedFieldType): boolean {
   if (ft.kind === 'String') return true;
   if (ft.kind === 'Option' || ft.kind === 'Vec') return isStringLikeType(ft.inner);
   return false;
+}
+
+export function fieldTypeNestingDepth(ft: ParsedFieldType): number {
+  if (ft.kind === 'Option' || ft.kind === 'Vec') return 1 + fieldTypeNestingDepth(ft.inner);
+  return 0;
+}
+
+export function flattenParsedFieldType(
+  ft: ParsedFieldType,
+  maxDepth = 4,
+): { ft: ParsedFieldType; changed: boolean } {
+  if (ft.kind === 'Option') {
+    const innerRes = flattenParsedFieldType(ft.inner, maxDepth);
+    if (innerRes.ft.kind === 'Option') {
+      return { ft: innerRes.ft, changed: true };
+    }
+    if (1 + fieldTypeNestingDepth(innerRes.ft) > maxDepth) {
+      let base: ParsedFieldType = innerRes.ft;
+      while (base.kind === 'Option' || base.kind === 'Vec') base = base.inner;
+      return { ft: { kind: 'Option', inner: base }, changed: true };
+    }
+    return { ft: { kind: 'Option', inner: innerRes.ft }, changed: innerRes.changed };
+  }
+  if (ft.kind === 'Vec') {
+    const innerRes = flattenParsedFieldType(ft.inner, maxDepth);
+    if (1 + fieldTypeNestingDepth(innerRes.ft) > maxDepth) {
+      let base = innerRes.ft;
+      while (base.kind === 'Option' || base.kind === 'Vec') base = base.inner;
+      return { ft: { kind: 'Vec', inner: base }, changed: true };
+    }
+    return { ft: { kind: 'Vec', inner: innerRes.ft }, changed: innerRes.changed };
+  }
+  return { ft, changed: false };
+}
+
+export function flattenFieldTypeString(
+  raw: string,
+  maxDepth = 4,
+): { typeStr: string; changed: boolean } {
+  const wrappers: Array<'Option' | 'Vec'> = [];
+  let cur = raw.trim();
+  let hadExcess = false;
+  while (wrappers.length < 32) {
+    const opt = stripGeneric(cur, 'Option');
+    if (opt !== null) {
+      wrappers.push('Option');
+      cur = opt;
+      continue;
+    }
+    const vec = stripGeneric(cur, 'Vec');
+    if (vec !== null) {
+      wrappers.push('Vec');
+      cur = vec;
+      continue;
+    }
+    break;
+  }
+  if (wrappers.length === 0) {
+    return { typeStr: toRustType(parseFieldType(cur)), changed: false };
+  }
+  const base = parseFieldType(cur);
+  // Collapse adjacent Option<Option<...>> and cap total wrapper depth to maxDepth
+  const collapsed: Array<'Option' | 'Vec'> = [];
+  for (const w of wrappers) {
+    if (w === 'Option' && collapsed[collapsed.length - 1] === 'Option') {
+      hadExcess = true;
+      continue;
+    }
+    collapsed.push(w);
+  }
+  let finalWrappers = collapsed;
+  if (collapsed.length > maxDepth) {
+    finalWrappers = [collapsed[0]];
+    hadExcess = true;
+  }
+  let built: ParsedFieldType = base;
+  for (let i = finalWrappers.length - 1; i >= 0; i -= 1) {
+    built = finalWrappers[i] === 'Option' ? { kind: 'Option', inner: built } : { kind: 'Vec', inner: built };
+  }
+  const out = toRustType(built);
+  return { typeStr: out, changed: hadExcess || out !== raw.trim() };
 }
 
 export function containsArabicText(text: string): boolean {
@@ -369,6 +481,7 @@ export function createTemplateBlueprint(lang: StudioLang = 'en'): BlueprintSpec 
         postconditions: ['returns deterministic registration identifier'],
       },
     ],
+    relations: [],
     seed_sources: {
       rust_files: [],
       schema_files: [],

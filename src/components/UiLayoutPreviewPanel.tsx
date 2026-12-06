@@ -6,6 +6,7 @@ import {
   renderProjectUiJs,
   resolveUiRtl,
 } from '../engine/generator';
+import { normalizeAndRepairBlueprint } from '../engine/normalizer';
 
 interface UiLayoutPreviewPanelProps {
   spec: BlueprintSpec;
@@ -18,10 +19,14 @@ const PREVIEW_STORAGE_PREFIX = 'drs_preview:';
 
 export const UiLayoutPreviewPanel: React.FC<UiLayoutPreviewPanelProps> = ({ spec, lang }) => {
   const isAr = lang === 'ar';
-  const ui = spec.ui_layout_spec;
+  const normalizedSpec = useMemo(
+    () => normalizeAndRepairBlueprint(spec, lang).spec,
+    [spec, lang],
+  );
+  const ui = normalizedSpec.ui_layout_spec;
   const [viewMode, setViewMode] = useState<PreviewTab>('live');
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const expectedStorageKey = `drs_app_state_${spec.project.name}`;
+  const expectedStorageKey = `drs_app_state_${normalizedSpec.project.name}`;
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -59,9 +64,9 @@ export const UiLayoutPreviewPanel: React.FC<UiLayoutPreviewPanelProps> = ({ spec
 
   const generatedAssets = useMemo(() => {
     if (!ui) return null;
-    const html = renderProjectUiHtml(spec, ui, lang);
-    const css = renderProjectUiCss(spec, ui, lang);
-    const js = renderProjectUiJs(spec, ui, lang);
+    const html = renderProjectUiHtml(normalizedSpec, ui, lang);
+    const css = renderProjectUiCss(normalizedSpec, ui, lang);
+    const js = renderProjectUiJs(normalizedSpec, ui, lang);
 
     let initialStateScript = '';
     if (viewMode === 'live') {
@@ -87,7 +92,7 @@ export const UiLayoutPreviewPanel: React.FC<UiLayoutPreviewPanelProps> = ({ spec
         `${initialStateScript}<script>\n${js}\n</script>`,
       );
     return { html, css, js, inlinedPreviewDoc };
-  }, [spec, ui, lang, viewMode, expectedStorageKey]);
+  }, [normalizedSpec, ui, lang, viewMode, expectedStorageKey]);
 
   if (!ui || !generatedAssets) {
     return (

@@ -8,62 +8,19 @@ import {
   isStringLikeType,
   parseFieldType,
 } from './types';
+import {
+  MAX_INPUT_BYTES_CAP,
+  MAX_ITEMS_CAP,
+  NETWORK_CRATES,
+  SECRET_MARKERS,
+  isRustKeyword,
+  isValidHexColor,
+  isValidPascalIdent,
+  isValidSnakeIdent,
+  normalizeCrateName,
+} from './rules';
 
-const RUST_KEYWORDS = new Set([
-  'abstract', 'as', 'async', 'await', 'become', 'box', 'break', 'const', 'continue', 'crate',
-  'do', 'dyn', 'else', 'enum', 'extern', 'false', 'final', 'fn', 'for', 'if', 'impl', 'in',
-  'let', 'loop', 'macro', 'match', 'mod', 'move', 'mut', 'override', 'priv', 'pub', 'ref',
-  'return', 'self', 'Self', 'static', 'struct', 'super', 'trait', 'true', 'try', 'type',
-  'typeof', 'unsafe', 'unsized', 'use', 'virtual', 'where', 'while', 'yield',
-]);
-
-const NETWORK_CRATES = new Set([
-  'reqwest',
-  'hyper',
-  'ureq',
-  'isahc',
-  'surf',
-  'curl',
-  'lettre',
-  'tonic',
-  'tungstenite',
-  'tokio_tungstenite',
-]);
-
-const SECRET_MARKERS = [
-  'sk_live_',
-  'sk_test_',
-  'ghp_',
-  'akia',
-  '-----begin private key-----',
-  '-----begin rsa private key-----',
-  'api_key=',
-  'secret_key=',
-  'password=',
-];
-
-export function isRustKeyword(ident: string): boolean {
-  return RUST_KEYWORDS.has(ident);
-}
-
-export function isValidSnakeIdent(ident: string): boolean {
-  if (!ident || isRustKeyword(ident)) return false;
-  if (ident.startsWith('_') || ident.endsWith('_') || ident.includes('__')) return false;
-  return /^[a-z][a-z0-9_]*$/.test(ident);
-}
-
-export function isValidPascalIdent(ident: string): boolean {
-  if (!ident || isRustKeyword(ident)) return false;
-  return /^[A-Z][a-zA-Z0-9]*$/.test(ident);
-}
-
-export function isValidHexColor(raw: string): boolean {
-  return /^#[0-9a-fA-F]{6}$/.test(raw);
-}
-
-function normalizeCrateName(name: string): string {
-  return name.trim().toLowerCase().replace(/-/g, '_');
-}
+export { isRustKeyword, isValidHexColor, isValidPascalIdent, isValidSnakeIdent };
 
 function pushErr(issues: ValidationIssue[], code: string, field: string, message: string): void {
   issues.push({ code, severity: 'error', field, message });
@@ -174,7 +131,7 @@ export function validateBlueprint(
   if (
     !Number.isFinite(rules.max_input_bytes) ||
     rules.max_input_bytes <= 0 ||
-    rules.max_input_bytes > 104_857_600
+    rules.max_input_bytes > MAX_INPUT_BYTES_CAP
   ) {
     pushErr(
       issues,
@@ -191,7 +148,7 @@ export function validateBlueprint(
   if (
     !Number.isFinite(rules.max_depth_or_items) ||
     rules.max_depth_or_items <= 0 ||
-    rules.max_depth_or_items > 1_000_000
+    rules.max_depth_or_items > MAX_ITEMS_CAP
   ) {
     pushErr(
       issues,
@@ -254,6 +211,9 @@ export function validateBlueprint(
         checkSecretString(p, `operations[${idx}].postconditions[${pidx}]`, lang, issues);
       });
     });
+    if (spec.ui_layout_spec) {
+      checkSecretString(spec.ui_layout_spec.title, 'ui_layout_spec.title', lang, issues);
+    }
   }
 
   const allSeeds = [
@@ -600,6 +560,238 @@ export function validateBlueprint(
       }
     });
   });
+
+  const seenRelNames = new Set<string>();
+  (spec.relations ?? []).forEach((rel, idx) => {
+    const rPath = `relations[${idx}]`;
+    if (rules.forbid_hardcoded_secrets) {
+      checkSecretString(rel.name, `${rPath}.name`, lang, issues);
+    }
+    if (!isValidSnakeIdent(rel.name)) {
+      pushErr(
+        issues,
+        'E047',
+        `${rPath}.name`,
+        tMsg(
+          lang,
+          `relation name '${rel.name}' must be a valid non-keyword snake_case identifier`,
+          `اسم العلاقة '${rel.name}' يجب أن يكون معرّف snake_case صالحاً`,
+        ),
+      );
+    }
+    if (seenRelNames.has(rel.name)) {
+      pushErr(
+        issues,
+        'E047',
+        `${rPath}.name`,
+        tMsg(lang, `duplicate relation name '${rel.name}'`, `اسم العلاقة مكرر: '${rel.name}'`),
+      );
+    }
+    seenRelNames.add(rel.name);
+
+    const srcEnt = spec.entities.find((e) => e.name === rel.source_entity);
+    const tgtEnt = spec.entities.find((e) => e.name === rel.target_entity);
+    if (!srcEnt) {
+      pushErr(
+        issues,
+        'E044',
+        `${rPath}.source_entity`,
+        tMsg(
+          lang,
+          `relation source_entity '${rel.source_entity}' does not exist`,
+          `الكيان المصدر '${rel.source_entity}' في العلاقة غير موجود`,
+        ),
+      );
+    }
+    if (!tgtEnt) {
+      pushErr(
+        issues,
+        'E044',
+        `${rPath}.target_entity`,
+        tMsg(
+          lang,
+          `relation target_entity '${rel.target_entity}' does not exist`,
+          `الكيان الهدف '${rel.target_entity}' في العلاقة غير موجود`,
+        ),
+      );
+    }
+
+    if (srcEnt && srcEnt.kind === 'struct' && !srcEnt.fields.some((f) => f.name === rel.source_field)) {
+      pushErr(
+        issues,
+        'E045',
+        `${rPath}.source_field`,
+        tMsg(
+          lang,
+          `relation source_field '${rel.source_field}' not found on entity '${srcEnt.name}'`,
+          `الحقل المرجعي '${rel.source_field}' غير موجود في الكيان '${srcEnt.name}'`,
+        ),
+      );
+    }
+    if (tgtEnt) {
+      const validTarget =
+        tgtEnt.kind === 'enum'
+          ? rel.target_field === 'label' || rel.target_field === 'id'
+          : rel.target_field === '_uid' || tgtEnt.fields.some((f) => f.name === rel.target_field);
+      if (!validTarget) {
+        pushErr(
+          issues,
+          'E045',
+          `${rPath}.target_field`,
+          tMsg(
+            lang,
+            `relation target_field '${rel.target_field}' not found on target entity '${tgtEnt.name}'`,
+            `الحقل الهدف '${rel.target_field}' غير موجود في الكيان '${tgtEnt.name}'`,
+          ),
+        );
+      }
+    }
+
+    if (srcEnt && tgtEnt && srcEnt.kind === 'struct') {
+      const srcField = srcEnt.fields.find((f) => f.name === rel.source_field);
+      if (srcField) {
+        let typeCompatible = true;
+        try {
+          const srcParsed = parseFieldType(srcField.field_type);
+          if (srcParsed.kind === 'Vec') {
+            typeCompatible = false;
+          } else {
+            let srcBase: ParsedFieldType = srcParsed;
+            while (srcBase.kind === 'Option' || srcBase.kind === 'Vec') srcBase = srcBase.inner;
+            if (tgtEnt.kind === 'enum') {
+              if (rel.target_field === 'label') {
+                typeCompatible = srcBase.kind === 'String';
+              } else if (rel.target_field === 'id') {
+                typeCompatible =
+                  srcBase.kind === 'U64' || srcBase.kind === 'I64' || srcBase.kind === 'String';
+              }
+            } else if (tgtEnt.kind === 'struct') {
+              if (rel.target_field === '_uid') {
+                typeCompatible =
+                  srcBase.kind === 'U64' || srcBase.kind === 'I64' || srcBase.kind === 'String';
+              } else {
+                const tgtField = tgtEnt.fields.find((f) => f.name === rel.target_field);
+                if (tgtField) {
+                  const tgtParsed = parseFieldType(tgtField.field_type);
+                  if (tgtParsed.kind === 'Vec') {
+                    typeCompatible = false;
+                  } else {
+                    let tgtBase: ParsedFieldType = tgtParsed;
+                    while (tgtBase.kind === 'Option' || tgtBase.kind === 'Vec') tgtBase = tgtBase.inner;
+                    const srcNum = srcBase.kind === 'U64' || srcBase.kind === 'I64' || srcBase.kind === 'F64';
+                    const tgtNum = tgtBase.kind === 'U64' || tgtBase.kind === 'I64' || tgtBase.kind === 'F64';
+                    typeCompatible = srcBase.kind === tgtBase.kind || (srcNum && tgtNum);
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          typeCompatible = true;
+        }
+        if (!typeCompatible) {
+          pushErr(
+            issues,
+            'E049',
+            rPath,
+            tMsg(
+              lang,
+              `incompatible types for relation '${rel.name}': ${rel.source_entity}.${rel.source_field} (${srcField.field_type}) -> ${rel.target_entity}.${rel.target_field}`,
+              `أنواع الحقول غير متوافقة في العلاقة '${rel.name}': ${rel.source_entity}.${rel.source_field} (${srcField.field_type}) -> ${rel.target_entity}.${rel.target_field}`,
+            ),
+          );
+        }
+      }
+    }
+
+    if (rel.source_entity === rel.target_entity && rel.on_delete === 'cascade') {
+      pushErr(
+        issues,
+        'E048',
+        `${rPath}.on_delete`,
+        tMsg(
+          lang,
+          `self-referential relation '${rel.name}' on '${rel.source_entity}' cannot use on_delete='cascade'`,
+          `العلاقة الذاتية '${rel.name}' على الكيان '${rel.source_entity}' لا يمكن أن تستخدم الحذف المتتالي (cascade)`,
+        ),
+      );
+    }
+
+    if (rel.effect !== 'reference_only') {
+      const srcField = srcEnt?.fields.find((f) => f.name === rel.source_delta_field);
+      const tgtField = tgtEnt?.fields.find((f) => f.name === rel.target_value_field);
+      let srcNum = false;
+      let tgtNum = false;
+      try {
+        if (srcField) srcNum = isNumericType(parseFieldType(srcField.field_type));
+        if (tgtField) tgtNum = isNumericType(parseFieldType(tgtField.field_type));
+      } catch {
+        srcNum = false;
+        tgtNum = false;
+      }
+      if (!srcNum || !tgtNum) {
+        pushErr(
+          issues,
+          'E046',
+          rPath,
+          tMsg(
+            lang,
+            'numeric effect relation requires valid numeric source_delta_field and target_value_field',
+            'العلاقة ذات الأثر الرقمي تتطلب حقلاً رقمياً صالحاً في المصدر والهدف',
+          ),
+        );
+      }
+    }
+  });
+
+  // Detect multi-hop directed cycles along cascade delete edges (target -> source)
+  const cascadeAdj = new Map<string, Array<{ idx: number; next: string; name: string }>>();
+  (spec.relations ?? []).forEach((rel, idx) => {
+    if (
+      rel.on_delete === 'cascade' &&
+      rel.source_entity !== rel.target_entity &&
+      seenEntities.has(rel.source_entity) &&
+      seenEntities.has(rel.target_entity)
+    ) {
+      const list = cascadeAdj.get(rel.target_entity) ?? [];
+      list.push({ idx, next: rel.source_entity, name: rel.name });
+      cascadeAdj.set(rel.target_entity, list);
+    }
+  });
+  if (cascadeAdj.size > 0) {
+    const color = new Map<string, number>();
+    const reportedEdges = new Set<number>();
+    const dfsCycle = (node: string): void => {
+      color.set(node, 1);
+      const edges = cascadeAdj.get(node) ?? [];
+      for (const edge of edges) {
+        const st = color.get(edge.next) ?? 0;
+        if (st === 1) {
+          if (!reportedEdges.has(edge.idx)) {
+            reportedEdges.add(edge.idx);
+            pushErr(
+              issues,
+              'E048',
+              `relations[${edge.idx}].on_delete`,
+              tMsg(
+                lang,
+                `cyclic cascade delete detected involving '${edge.name}' (${edge.next} -> ${node})`,
+                `تم اكتشاف دورة حذف متتالي (cascade cycle) عبر العلاقة '${edge.name}' (${edge.next} -> ${node})`,
+              ),
+            );
+          }
+        } else if (st === 0) {
+          dfsCycle(edge.next);
+        }
+      }
+      color.set(node, 2);
+    };
+    for (const start of Array.from(cascadeAdj.keys()).sort()) {
+      if ((color.get(start) ?? 0) === 0) {
+        dfsCycle(start);
+      }
+    }
+  }
 
   if (spec.ui_layout_spec) {
     const ui = spec.ui_layout_spec;

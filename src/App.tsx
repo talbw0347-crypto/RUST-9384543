@@ -6,6 +6,7 @@ import { SeedExtractorPanel } from './components/SeedExtractorPanel';
 import { UiLayoutPreviewPanel } from './components/UiLayoutPreviewPanel';
 import { WindowsExeBundlePanel } from './components/WindowsExeBundlePanel';
 import { generateProject } from './engine/generator';
+import { normalizeAndRepairBlueprint } from './engine/normalizer';
 import {
   BlueprintSpec,
   EntitySpec,
@@ -31,9 +32,17 @@ export default function App() {
   const lang: StudioLang = spec.project.language ?? 'en';
   const isAr = lang === 'ar';
 
-  const liveReport = useMemo(() => validateBlueprint(spec, lang), [spec, lang]);
+  const { spec: normalizedSpec, report: repairReport } = useMemo(
+    () => normalizeAndRepairBlueprint(spec, lang),
+    [spec, lang],
+  );
+  const liveReport = useMemo(
+    () => validateBlueprint(normalizedSpec, lang),
+    [normalizedSpec, lang],
+  );
   const errorCount = liveReport.issues.filter((i) => i.severity === 'error').length;
   const warningCount = liveReport.issues.filter((i) => i.severity === 'warning').length;
+  const semanticRepairCount = repairReport.notices.filter((n) => n.semantic_impact).length;
 
   const runGenerate = (targetSpec: BlueprintSpec = spec, workspace = existingWorkspaceFiles) => {
     const activeLang = targetSpec.project.language ?? 'en';
@@ -71,7 +80,9 @@ export default function App() {
       ...spec,
       entities: [...spec.entities, ...additions],
     };
-    setSpec(nextSpec);
+    const activeLang: StudioLang = nextSpec.project.language ?? 'en';
+    const { spec: normalizedMerged } = normalizeAndRepairBlueprint(nextSpec, activeLang);
+    setSpec(normalizedMerged);
     setActiveTab('blueprint');
   };
 
@@ -342,6 +353,40 @@ export default function App() {
                 })}
               </div>
             )}
+
+            {repairReport.notices.length > 0 && (
+              <div className="space-y-1.5 border-t border-slate-100 pt-2.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-700">
+                  <span>{isAr ? 'التطبيع والإصلاح المسبق' : 'Pre-Check Normalization'}</span>
+                  <span dir="ltr" className="font-mono tabular-nums text-slate-500">
+                    {repairReport.repaired_count}
+                    {semanticRepairCount > 0 ? ` (${semanticRepairCount}!)` : ''}
+                  </span>
+                </div>
+                <div className="max-h-40 space-y-1.5 overflow-y-auto">
+                  {repairReport.notices.map((notice, nIdx) => (
+                    <div
+                      key={`${notice.code}-${notice.field}-${nIdx}`}
+                      className={`rounded-md border px-2.5 py-1.5 text-[11px] ${
+                        notice.semantic_impact
+                          ? 'border-amber-200 bg-amber-50 text-amber-900'
+                          : 'border-slate-200 bg-slate-50 text-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1 font-mono font-semibold">
+                        <span>{notice.code}</span>
+                        {notice.semantic_impact && (
+                          <span className="text-[10px]">
+                            {isAr ? 'تغيير تسمية/بنية' : 'Review change'}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 leading-snug">{notice.message}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
 
           <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
@@ -385,7 +430,7 @@ export default function App() {
 
         <main className="min-w-0 flex-1">
           {activeTab === 'blueprint' && (
-            <BlueprintEditor spec={spec} onChange={setSpec} />
+            <BlueprintEditor spec={spec} normalizedSpec={normalizedSpec} onChange={setSpec} />
           )}
           {activeTab === 'seeds' && (
             <SeedExtractorPanel
@@ -407,7 +452,7 @@ export default function App() {
             />
           )}
           {activeTab === 'preview' && (
-            <UiLayoutPreviewPanel spec={spec} lang={lang} />
+            <UiLayoutPreviewPanel spec={normalizedSpec} lang={lang} />
           )}
           {activeTab === 'windows_exe' && <WindowsExeBundlePanel lang={lang} />}
         </main>

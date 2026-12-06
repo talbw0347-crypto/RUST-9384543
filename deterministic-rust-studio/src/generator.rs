@@ -5,9 +5,10 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::StudioError;
 use crate::i18n::{contains_arabic, Lang};
+use crate::normalizer::normalize_and_repair_blueprint;
 use crate::schema::{
-    Archetype, ArchitectureStyle, BlueprintSpec, EntityKind, EntitySpec, FieldSpec, FieldType,
-    OperationSpec, UiLayoutSpec,
+    Archetype, ArchitectureStyle, BlueprintSpec, DeletePolicy, EntityKind, EntitySpec, FieldSpec,
+    FieldType, OperationSpec, RelationEffectKind, RelationSpec, UiLayoutSpec,
 };
 use crate::validator::validate_blueprint_with_lang;
 
@@ -30,6 +31,9 @@ pub fn generate_project_with_lang(
     output_dir: &Path,
     lang: Lang,
 ) -> Result<GenerationSummary, StudioError> {
+    let mut normalized_spec = spec.clone();
+    let _repairs = normalize_and_repair_blueprint(&mut normalized_spec, lang);
+    let spec = &normalized_spec;
     validate_blueprint_with_lang(spec, lang)?;
     validate_output_root(output_dir)?;
 
@@ -438,19 +442,95 @@ fn render_config_rs(spec: &BlueprintSpec) -> String {
     out
 }
 
+fn usable_struct_relations<'a>(
+    spec: &'a BlueprintSpec,
+) -> Vec<(String, &'a RelationSpec, &'a EntitySpec, &'a EntitySpec, &'a FieldSpec, &'a FieldSpec, bool)> {
+    let mut out = Vec::new();
+    let mut emitted_names = BTreeSet::new();
+    for rel in &spec.relations {
+        let Some(src_ent) = spec
+            .entities
+            .iter()
+            .find(|e| e.kind == EntityKind::Struct && e.name == rel.source_entity)
+        else {
+            continue;
+        };
+        let Some(tgt_ent) = spec
+            .entities
+            .iter()
+            .find(|e| e.kind == EntityKind::Struct && e.name == rel.target_entity)
+        else {
+            continue;
+        };
+        let Some(src_field) = src_ent.fields.iter().find(|f| f.name == rel.source_field) else {
+            continue;
+        };
+        let Some(tgt_field) = tgt_ent.fields.iter().find(|f| f.name == rel.target_field) else {
+            continue;
+        };
+        let mut fn_suffix = rel.name.clone();
+        while !emitted_names.insert(fn_suffix.clone()) {
+            fn_suffix.push_str("_rel");
+        }
+        let has_effect = matches!(
+            rel.effect,
+            RelationEffectKind::DecrementTarget | RelationEffectKind::IncrementTarget
+        ) && rel.source_delta_field.as_deref().is_some_and(|sdf| {
+            src_ent.fields.iter().any(|f| {
+                f.name == sdf
+                    && !f.field_type.is_option()
+                    && !f.field_type.is_vec()
+                    && f.field_type.is_numeric()
+            })
+        }) && rel.target_value_field.as_deref().is_some_and(|tvf| {
+            tgt_ent.fields.iter().any(|f| {
+                f.name == tvf
+                    && !f.field_type.is_option()
+                    && !f.field_type.is_vec()
+                    && f.field_type.is_numeric()
+            })
+        });
+        out.push((
+            fn_suffix,
+            rel,
+            src_ent,
+            tgt_ent,
+            src_field,
+            tgt_field,
+            has_effect,
+        ));
+    }
+    out
+}
+
+fn entity_store_field_name(name: &str) -> String {
+    format!("{}_records", crate::rules::pascal_to_snake(name))
+}
+
 fn render_models_rs(spec: &BlueprintSpec) -> String {
     let has_structs = spec.entities.iter().any(|e| e.kind == EntityKind::Struct);
+    let usable_rels = usable_struct_relations(spec);
+    let has_usable_rels = !usable_rels.is_empty();
     let has_vec_field = spec.entities.iter().any(|e| {
-        e.kind == EntityKind::Struct && e.fields.iter().any(|f| matches!(f.field_type, FieldType::Vec(_)))
+        e.kind == EntityKind::Struct
+            && e.fields
+                .iter()
+                .any(|f| matches!(f.field_type, FieldType::Vec(_)))
     });
 
     let mut out = String::new();
+    if has_usable_rels {
+        let _ = writeln!(out, "use std::collections::BTreeSet;");
+    }
     if has_vec_field {
-        let _ = writeln!(out, "use crate::config::{{check_collection_limit, RuntimeConfig}};");
+        let _ = writeln!(
+            out,
+            "use crate::config::{{check_collection_limit, RuntimeConfig}};"
+        );
     } else if has_structs {
         let _ = writeln!(out, "use crate::config::RuntimeConfig;");
     }
-    if has_structs {
+    if has_structs || has_usable_rels {
         let _ = writeln!(out, "use crate::error::AppError;\n");
     }
 
@@ -467,11 +547,621 @@ fn render_models_rs(spec: &BlueprintSpec) -> String {
         }
     }
 
+    if has_usable_rels {
+        render_relation_helpers(&mut out, spec, &usable_rels);
+    }
+
     let _ = writeln!(out, "// [GENERATED-END: domain_models]\n");
     let _ = writeln!(out, "// [USER-CODE-START: custom_model_methods]");
     let _ = writeln!(out, "// Add custom domain methods or trait impls here.");
     let _ = writeln!(out, "// [USER-CODE-END: custom_model_methods]");
     out
+}
+
+fn render_relation_match_expr(
+    src_var: &str,
+    src_field: &FieldSpec,
+    tgt_var: &str,
+    tgt_field: &FieldSpec,
+) -> (String, String) {
+    let sf = &src_field.name;
+    let tf = &tgt_field.name;
+    let src_base = src_field.field_type.innermost_base();
+    let tgt_base = tgt_field.field_type.innermost_base();
+    let src_opt = src_field.field_type.is_option();
+    let tgt_opt = tgt_field.field_type.is_option();
+
+    if src_field.field_type.is_vec() || tgt_field.field_type.is_vec() {
+        return ("false".to_string(), "true".to_string());
+    }
+
+    let src_present = if src_opt {
+        format!("{src_var}.{sf}.is_some()")
+    } else if matches!(src_base, FieldType::String) {
+        format!("!{src_var}.{sf}.trim().is_empty()")
+    } else {
+        "true".to_string()
+    };
+
+    let src_str_expr = if src_opt && matches!(src_base, FieldType::String) {
+        format!("{src_var}.{sf}.as_deref().unwrap_or(\"\").trim()")
+    } else if matches!(src_base, FieldType::String) {
+        format!("{src_var}.{sf}.trim()")
+    } else if src_opt {
+        format!("{src_var}.{sf}.map(|v| v.to_string()).unwrap_or_default()")
+    } else {
+        format!("{src_var}.{sf}.to_string()")
+    };
+
+    let match_expr = match (&src_base, &tgt_base, src_opt, tgt_opt) {
+        (FieldType::String, FieldType::String, _, false) => {
+            format!("{tgt_var}.{tf}.trim() == {src_str_expr}")
+        }
+        (FieldType::String, FieldType::String, _, true) => {
+            format!("{tgt_var}.{tf}.as_deref().map(str::trim) == Some({src_str_expr})")
+        }
+        (_, FieldType::String, _, false) => {
+            format!("{tgt_var}.{tf}.trim() == {src_str_expr}")
+        }
+        (_, FieldType::String, _, true) => {
+            format!("{tgt_var}.{tf}.as_deref().map(str::trim) == Some({src_str_expr}.as_str())")
+        }
+        (FieldType::String, _, _, false) => {
+            format!("{tgt_var}.{tf}.to_string() == {src_str_expr}")
+        }
+        (FieldType::String, _, _, true) => {
+            format!("{tgt_var}.{tf}.map(|v| v.to_string()).as_deref() == Some({src_str_expr})")
+        }
+        (FieldType::U64, FieldType::U64, false, false)
+        | (FieldType::I64, FieldType::I64, false, false) => {
+            format!("{tgt_var}.{tf} == {src_var}.{sf}")
+        }
+        (FieldType::U64, FieldType::U64, true, false)
+        | (FieldType::I64, FieldType::I64, true, false) => {
+            format!("Some({tgt_var}.{tf}) == {src_var}.{sf}")
+        }
+        (FieldType::U64, FieldType::U64, false, true)
+        | (FieldType::I64, FieldType::I64, false, true) => {
+            format!("{tgt_var}.{tf} == Some({src_var}.{sf})")
+        }
+        (_, _, true, true) if src_base == tgt_base => {
+            format!("{tgt_var}.{tf} == {src_var}.{sf}")
+        }
+        _ => {
+            let tgt_s = if tgt_opt {
+                format!("{tgt_var}.{tf}.map(|v| v.to_string()).unwrap_or_default()")
+            } else {
+                format!("{tgt_var}.{tf}.to_string()")
+            };
+            format!("{tgt_s} == {src_str_expr}")
+        }
+    };
+
+    (src_present, match_expr)
+}
+
+fn render_relation_helpers(
+    out: &mut String,
+    spec: &BlueprintSpec,
+    usable_rels: &[(
+        String,
+        &RelationSpec,
+        &EntitySpec,
+        &EntitySpec,
+        &FieldSpec,
+        &FieldSpec,
+        bool,
+    )],
+) {
+    for (fn_suffix, rel, src_ent, tgt_ent, src_field, tgt_field, has_effect) in usable_rels {
+        let (src_present, match_expr) =
+            render_relation_match_expr("source", src_field, "target", tgt_field);
+        let optional_ref = !src_field.required || src_field.field_type.is_option();
+
+        let _ = writeln!(
+            out,
+            "pub fn validate_rel_{fn_suffix}(source: &{}, targets: &[{}]) -> Result<(), AppError> {{",
+            src_ent.name, tgt_ent.name
+        );
+        if optional_ref {
+            let _ = writeln!(out, "    if !({src_present}) {{ return Ok(()); }}");
+        } else {
+            let _ = writeln!(
+                out,
+                "    if !({src_present}) {{ return Err(AppError::Validation(\"{}.{} must reference a valid {}\".to_string())); }}",
+                src_ent.name, src_field.name, tgt_ent.name
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    let Some(matched) = targets.iter().find(|target| {match_expr}) else {{"
+        );
+        let _ = writeln!(
+            out,
+            "        return Err(AppError::Validation(\"{}.{} references missing {}.{}\".to_string()));",
+            src_ent.name, src_field.name, tgt_ent.name, tgt_field.name
+        );
+        let _ = writeln!(out, "    }};");
+
+        if rel.effect == RelationEffectKind::DecrementTarget {
+            if let (Some(sdf), Some(tvf)) = (
+                rel.source_delta_field.as_deref(),
+                rel.target_value_field.as_deref(),
+            ) {
+                let sf_delta = src_ent.fields.iter().find(|f| f.name == sdf);
+                let tf_val = tgt_ent.fields.iter().find(|f| f.name == tvf);
+                if let (Some(sd), Some(tv)) = (sf_delta, tf_val) {
+                    if *has_effect {
+                        if sd.field_type == tv.field_type {
+                            let _ = writeln!(
+                                out,
+                                "    if matched.{tvf} < source.{sdf} {{ return Err(AppError::Validation(\"{}.{tvf} insufficient for {}.{sdf}\".to_string())); }}",
+                                tgt_ent.name, src_ent.name
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    if (matched.{tvf} as f64) < (source.{sdf} as f64) {{ return Err(AppError::Validation(\"{}.{tvf} insufficient for {}.{sdf}\".to_string())); }}",
+                                tgt_ent.name, src_ent.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let _ = writeln!(out, "    let _ = matched;");
+        let _ = writeln!(out, "    Ok(())");
+        let _ = writeln!(out, "}}\n");
+
+        if *has_effect {
+            if let (Some(sdf), Some(tvf)) = (
+                rel.source_delta_field.as_deref(),
+                rel.target_value_field.as_deref(),
+            ) {
+                if let (Some(sd), Some(tv)) = (
+                    src_ent.fields.iter().find(|f| f.name == sdf),
+                    tgt_ent.fields.iter().find(|f| f.name == tvf),
+                ) {
+                    let _ = writeln!(
+                        out,
+                        "pub fn apply_rel_{fn_suffix}(source: &{}, target: &mut {}) -> Result<(), AppError> {{",
+                        src_ent.name, tgt_ent.name
+                    );
+                    if rel.effect == RelationEffectKind::DecrementTarget {
+                        match (&tv.field_type, &sd.field_type) {
+                            (FieldType::U64, FieldType::U64) => {
+                                let _ = writeln!(
+                                    out,
+                                    "    target.{tvf} = target.{tvf}.checked_sub(source.{sdf}).ok_or_else(|| AppError::Validation(\"{}.{tvf} insufficient\".to_string()))?;",
+                                    tgt_ent.name
+                                );
+                            }
+                            (FieldType::I64, FieldType::I64) => {
+                                let _ = writeln!(
+                                    out,
+                                    "    if target.{tvf} < source.{sdf} {{ return Err(AppError::Validation(\"{}.{tvf} insufficient\".to_string())); }}",
+                                    tgt_ent.name
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "    target.{tvf} = target.{tvf}.saturating_sub(source.{sdf});"
+                                );
+                            }
+                            _ => {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (target.{tvf} as f64) < (source.{sdf} as f64) {{ return Err(AppError::Validation(\"{}.{tvf} insufficient\".to_string())); }}",
+                                    tgt_ent.name
+                                );
+                                let target_cast = match tv.field_type {
+                                    FieldType::U64 => "as u64",
+                                    FieldType::I64 => "as i64",
+                                    _ => "",
+                                };
+                                if target_cast.is_empty() {
+                                    let _ = writeln!(
+                                        out,
+                                        "    target.{tvf} = (target.{tvf} as f64) - (source.{sdf} as f64);"
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    target.{tvf} = ((target.{tvf} as f64) - (source.{sdf} as f64)) {target_cast};"
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        match (&tv.field_type, &sd.field_type) {
+                            (FieldType::U64, FieldType::U64) | (FieldType::I64, FieldType::I64) => {
+                                let _ = writeln!(
+                                    out,
+                                    "    target.{tvf} = target.{tvf}.saturating_add(source.{sdf});"
+                                );
+                            }
+                            _ => {
+                                let target_cast = match tv.field_type {
+                                    FieldType::U64 => "as u64",
+                                    FieldType::I64 => "as i64",
+                                    _ => "",
+                                };
+                                if target_cast.is_empty() {
+                                    let _ = writeln!(
+                                        out,
+                                        "    target.{tvf} = (target.{tvf} as f64) + (source.{sdf} as f64);"
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    target.{tvf} = ((target.{tvf} as f64) + (source.{sdf} as f64)) {target_cast};"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let _ = writeln!(out, "    Ok(())");
+                    let _ = writeln!(out, "}}\n");
+
+                    let _ = writeln!(
+                        out,
+                        "pub fn reverse_rel_{fn_suffix}(source: &{}, target: &mut {}) -> Result<(), AppError> {{",
+                        src_ent.name, tgt_ent.name
+                    );
+                    if rel.effect == RelationEffectKind::DecrementTarget {
+                        match (&tv.field_type, &sd.field_type) {
+                            (FieldType::U64, FieldType::U64) | (FieldType::I64, FieldType::I64) => {
+                                let _ = writeln!(
+                                    out,
+                                    "    target.{tvf} = target.{tvf}.saturating_add(source.{sdf});"
+                                );
+                            }
+                            _ => {
+                                let target_cast = match tv.field_type {
+                                    FieldType::U64 => "as u64",
+                                    FieldType::I64 => "as i64",
+                                    _ => "",
+                                };
+                                if target_cast.is_empty() {
+                                    let _ = writeln!(
+                                        out,
+                                        "    target.{tvf} = (target.{tvf} as f64) + (source.{sdf} as f64);"
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        out,
+                                        "    target.{tvf} = ((target.{tvf} as f64) + (source.{sdf} as f64)) {target_cast};"
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        match (&tv.field_type, &sd.field_type) {
+                            (FieldType::U64, FieldType::U64) => {
+                                let _ = writeln!(
+                                    out,
+                                    "    target.{tvf} = target.{tvf}.checked_sub(source.{sdf}).ok_or_else(|| AppError::Validation(\"{}.{tvf} would become negative on reversal\".to_string()))?;",
+                                    tgt_ent.name
+                                );
+                            }
+                            (FieldType::I64, FieldType::I64) => {
+                                let _ = writeln!(
+                                    out,
+                                    "    let next = target.{tvf}.saturating_sub(source.{sdf});"
+                                );
+                                if let Some(rmin) = tv.constraints.range_min {
+                                    let lit = format_numeric_literal(&tv.field_type, rmin);
+                                    let _ = writeln!(
+                                        out,
+                                        "    if next < {lit} {{ return Err(AppError::Validation(\"{}.{tvf} below minimum on reversal\".to_string())); }}",
+                                        tgt_ent.name
+                                    );
+                                }
+                                let _ = writeln!(out, "    target.{tvf} = next;");
+                            }
+                            _ => {
+                                let min_bound = tv.constraints.range_min.unwrap_or(if matches!(tv.field_type, FieldType::U64) { 0.0 } else { f64::NEG_INFINITY });
+                                let _ = writeln!(
+                                    out,
+                                    "    let next_f = (target.{tvf} as f64) - (source.{sdf} as f64);"
+                                );
+                                if min_bound.is_finite() {
+                                    let _ = writeln!(
+                                        out,
+                                        "    if next_f < {min_bound:.1} {{ return Err(AppError::Validation(\"{}.{tvf} below minimum on reversal\".to_string())); }}",
+                                        tgt_ent.name
+                                    );
+                                }
+                                let target_cast = match tv.field_type {
+                                    FieldType::U64 => "as u64",
+                                    FieldType::I64 => "as i64",
+                                    _ => "",
+                                };
+                                if target_cast.is_empty() {
+                                    let _ = writeln!(out, "    target.{tvf} = next_f;");
+                                } else {
+                                    let _ = writeln!(out, "    target.{tvf} = next_f {target_cast};");
+                                }
+                            }
+                        }
+                    }
+                    let _ = writeln!(out, "    Ok(())");
+                    let _ = writeln!(out, "}}\n");
+                }
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "pub fn check_delete_{fn_suffix}(target: &{}, sources: &[{}]) -> Result<usize, AppError> {{",
+            tgt_ent.name, src_ent.name
+        );
+        let _ = writeln!(
+            out,
+            "    let ref_count = sources.iter().filter(|source| ({src_present}) && ({match_expr})).count();"
+        );
+        if rel.on_delete == DeletePolicy::Restrict {
+            let _ = writeln!(
+                out,
+                "    if ref_count > 0 {{ return Err(AppError::Validation(format!(\"cannot delete {} referenced by {{ref_count}} {} record(s)\"))); }}",
+                tgt_ent.name, src_ent.name
+            );
+        }
+        let _ = writeln!(out, "    Ok(ref_count)");
+        let _ = writeln!(out, "}}\n");
+    }
+
+    let struct_entities: Vec<&EntitySpec> = spec
+        .entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::Struct)
+        .collect();
+    if struct_entities.is_empty() {
+        return;
+    }
+
+    let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Default)]");
+    let _ = writeln!(out, "pub struct DomainStore {{");
+    for ent in &struct_entities {
+        let f_name = entity_store_field_name(&ent.name);
+        let _ = writeln!(out, "    pub {f_name}: Vec<{}>,", ent.name);
+    }
+    let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]");
+    let _ = writeln!(out, "enum CascadeKey {{");
+    for ent in &struct_entities {
+        let _ = writeln!(out, "    {}(usize),", ent.name);
+    }
+    let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(
+        out,
+        "fn collect_delete_closure(store: &DomainStore, root: CascadeKey) -> Result<(Vec<CascadeKey>, BTreeSet<CascadeKey>, usize), AppError> {{"
+    );
+    let _ = writeln!(out, "    let mut queue = vec![root];");
+    let _ = writeln!(out, "    let mut visited = BTreeSet::new();");
+    let _ = writeln!(out, "    visited.insert(root);");
+    let _ = writeln!(out, "    let mut cursor = 0usize;");
+    let _ = writeln!(out, "    while cursor < queue.len() {{");
+    let _ = writeln!(out, "        let current = queue[cursor];");
+    let _ = writeln!(out, "        cursor += 1;");
+    let _ = writeln!(out, "        match current {{");
+    for ent in &struct_entities {
+        let t_field = entity_store_field_name(&ent.name);
+        let cascade_in: Vec<_> = usable_rels
+            .iter()
+            .filter(|(_, r, _, t, _, _, _)| {
+                t.name == ent.name && r.on_delete == DeletePolicy::Cascade
+            })
+            .collect();
+        if cascade_in.is_empty() {
+            let _ = writeln!(out, "            CascadeKey::{}(_) => {{}}", ent.name);
+        } else {
+            let _ = writeln!(out, "            CascadeKey::{}(t_idx) => {{", ent.name);
+            let _ = writeln!(out, "                let target = &store.{t_field}[t_idx];");
+            for (_, _, src_ent, _, src_field, tgt_field, _) in cascade_in {
+                let s_field = entity_store_field_name(&src_ent.name);
+                let (src_present, match_expr) =
+                    render_relation_match_expr("source", src_field, "target", tgt_field);
+                let _ = writeln!(
+                    out,
+                    "                for (s_idx, source) in store.{s_field}.iter().enumerate() {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "                    if ({src_present}) && ({match_expr}) {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "                        let next_key = CascadeKey::{}(s_idx);",
+                    src_ent.name
+                );
+                let _ = writeln!(
+                    out,
+                    "                        if visited.insert(next_key) {{ queue.push(next_key); }}"
+                );
+                let _ = writeln!(out, "                    }}");
+                let _ = writeln!(out, "                }}");
+            }
+            let _ = writeln!(out, "            }}");
+        }
+    }
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+
+    let _ = writeln!(out, "    let mut total_refs = 0usize;");
+    let _ = writeln!(out, "    for node in &queue {{");
+    let _ = writeln!(out, "        match *node {{");
+    for ent in &struct_entities {
+        let t_field = entity_store_field_name(&ent.name);
+        let incoming: Vec<_> = usable_rels
+            .iter()
+            .filter(|(_, _, _, t, _, _, _)| t.name == ent.name)
+            .collect();
+        if incoming.is_empty() {
+            let _ = writeln!(out, "            CascadeKey::{}(_) => {{}}", ent.name);
+        } else {
+            let _ = writeln!(out, "            CascadeKey::{}(t_idx) => {{", ent.name);
+            let _ = writeln!(out, "                let target = &store.{t_field}[t_idx];");
+            for (fn_suffix, _, src_ent, _, _, _, _) in incoming {
+                let s_field = entity_store_field_name(&src_ent.name);
+                let _ = writeln!(
+                    out,
+                    "                let active_sources: Vec<{}> = store.{s_field}.iter().enumerate().filter(|(s_idx, _)| !visited.contains(&CascadeKey::{}(*s_idx))).map(|(_, r)| r.clone()).collect();",
+                    src_ent.name, src_ent.name
+                );
+                let _ = writeln!(
+                    out,
+                    "                let refs = check_delete_{fn_suffix}(target, &active_sources)?;"
+                );
+                let _ = writeln!(
+                    out,
+                    "                total_refs = total_refs.saturating_add(refs);"
+                );
+            }
+            let _ = writeln!(out, "            }}");
+        }
+    }
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    Ok((queue, visited, total_refs))");
+    let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(
+        out,
+        "fn apply_delete_closure(store: &mut DomainStore, root: CascadeKey) -> Result<usize, AppError> {{"
+    );
+    let _ = writeln!(
+        out,
+        "    let (queue, visited, _refs) = collect_delete_closure(store, root)?;"
+    );
+    let _ = writeln!(out, "    let mut trial = store.clone();");
+    let _ = writeln!(out, "    for node in &queue {{");
+    let _ = writeln!(out, "        match *node {{");
+    for ent in &struct_entities {
+        let t_field = entity_store_field_name(&ent.name);
+        let nullify_in: Vec<_> = usable_rels
+            .iter()
+            .filter(|(_, r, _, t, _, _, _)| t.name == ent.name && r.on_delete == DeletePolicy::Nullify)
+            .collect();
+        let eff_out: Vec<_> = usable_rels
+            .iter()
+            .filter(|(_, _, s, _, _, _, has_eff)| s.name == ent.name && *has_eff)
+            .collect();
+        if nullify_in.is_empty() && eff_out.is_empty() {
+            let _ = writeln!(out, "            CascadeKey::{}(_) => {{}}", ent.name);
+        } else {
+            let _ = writeln!(out, "            CascadeKey::{}(n_idx) => {{", ent.name);
+            let _ = writeln!(out, "                let deleted_row = store.{t_field}[n_idx].clone();");
+            for (_, _, src_ent, _, src_field, tgt_field, _) in nullify_in {
+                let s_field = entity_store_field_name(&src_ent.name);
+                let sf = &src_field.name;
+                let (_, match_expr) =
+                    render_relation_match_expr("source", src_field, "target", tgt_field);
+                let _ = writeln!(out, "                let target = &deleted_row;");
+                let _ = writeln!(
+                    out,
+                    "                for (s_idx, source) in trial.{s_field}.iter_mut().enumerate() {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "                    if !visited.contains(&CascadeKey::{}(s_idx)) && ({match_expr}) {{",
+                    src_ent.name
+                );
+                if src_field.field_type.is_option() {
+                    let _ = writeln!(out, "                        source.{sf} = None;");
+                } else if matches!(src_field.field_type, FieldType::String) {
+                    let _ = writeln!(out, "                        source.{sf}.clear();");
+                } else if matches!(src_field.field_type, FieldType::Bool) {
+                    let _ = writeln!(out, "                        source.{sf} = false;");
+                } else {
+                    let _ = writeln!(out, "                        source.{sf} = 0;");
+                }
+                let _ = writeln!(out, "                    }}");
+                let _ = writeln!(out, "                }}");
+            }
+            for (fn_suffix, _, _, tgt_ent, src_field, tgt_field, _) in eff_out {
+                let tgt_store_field = entity_store_field_name(&tgt_ent.name);
+                let (src_present, match_expr) =
+                    render_relation_match_expr("source", src_field, "target", tgt_field);
+                let _ = writeln!(out, "                let source = &deleted_row;");
+                let _ = writeln!(out, "                if {src_present} {{");
+                let _ = writeln!(
+                    out,
+                    "                    for (t_i, target) in trial.{tgt_store_field}.iter_mut().enumerate() {{"
+                );
+                let _ = writeln!(
+                    out,
+                    "                        if !visited.contains(&CascadeKey::{}(t_i)) && ({match_expr}) {{",
+                    tgt_ent.name
+                );
+                let _ = writeln!(
+                    out,
+                    "                            reverse_rel_{fn_suffix}(source, target)?;"
+                );
+                let _ = writeln!(out, "                            break;");
+                let _ = writeln!(out, "                        }}");
+                let _ = writeln!(out, "                    }}");
+                let _ = writeln!(out, "                }}");
+            }
+            let _ = writeln!(out, "            }}");
+        }
+    }
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+
+    for ent in &struct_entities {
+        let f_name = entity_store_field_name(&ent.name);
+        let _ = writeln!(
+            out,
+            "    let mut rm_{f_name}: Vec<usize> = visited.iter().filter_map(|k| if let CascadeKey::{}(i) = k {{ Some(*i) }} else {{ None }}).collect();",
+            ent.name
+        );
+        let _ = writeln!(out, "    rm_{f_name}.sort_unstable_by(|a, b| b.cmp(a));");
+        let _ = writeln!(out, "    for rm_i in rm_{f_name} {{");
+        let _ = writeln!(out, "        trial.{f_name}.remove(rm_i);");
+        let _ = writeln!(out, "    }}");
+    }
+    let _ = writeln!(out, "    *store = trial;");
+    let _ = writeln!(out, "    Ok(queue.len())");
+    let _ = writeln!(out, "}}\n");
+
+    for ent in &struct_entities {
+        let ent_snake = crate::rules::pascal_to_snake(&ent.name);
+        let store_field = entity_store_field_name(&ent.name);
+        let _ = writeln!(
+            out,
+            "pub fn check_delete_{ent_snake}(store: &DomainStore, idx: usize) -> Result<usize, AppError> {{"
+        );
+        let _ = writeln!(
+            out,
+            "    if idx >= store.{store_field}.len() {{ return Err(AppError::Validation(\"{} index out of bounds\".to_string())); }}",
+            ent.name
+        );
+        let _ = writeln!(
+            out,
+            "    let (_q, _v, refs) = collect_delete_closure(store, CascadeKey::{}(idx))?;",
+            ent.name
+        );
+        let _ = writeln!(out, "    Ok(refs)");
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(
+            out,
+            "pub fn apply_delete_{ent_snake}(store: &mut DomainStore, idx: usize) -> Result<usize, AppError> {{"
+        );
+        let _ = writeln!(
+            out,
+            "    if idx >= store.{store_field}.len() {{ return Err(AppError::Validation(\"{} index out of bounds\".to_string())); }}",
+            ent.name
+        );
+        let _ = writeln!(
+            out,
+            "    apply_delete_closure(store, CascadeKey::{}(idx))",
+            ent.name
+        );
+        let _ = writeln!(out, "}}\n");
+    }
 }
 
 fn render_struct_entity(out: &mut String, entity: &EntitySpec) {
@@ -658,6 +1348,13 @@ fn format_numeric_literal(ft: &FieldType, value: f64) -> String {
 
 fn render_operations_rs(spec: &BlueprintSpec) -> String {
     let has_ops = !spec.operations.is_empty();
+    let usable_rels = usable_struct_relations(spec);
+    let has_usable_rels = !usable_rels.is_empty();
+    let struct_entities: Vec<&EntitySpec> = spec
+        .entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::Struct)
+        .collect();
     let needs_sanitize = spec.red_line_rules.sanitize_inputs
         && spec
             .operations
@@ -665,7 +1362,7 @@ fn render_operations_rs(spec: &BlueprintSpec) -> String {
             .any(|op| op.params.iter().any(|p| matches!(p.param_type, FieldType::String)));
 
     let mut out = String::new();
-    if has_ops {
+    if has_ops || has_usable_rels {
         if needs_sanitize {
             let _ = writeln!(out, "use crate::config::{{RuntimeConfig, sanitize_text}};");
         } else {
@@ -674,19 +1371,35 @@ fn render_operations_rs(spec: &BlueprintSpec) -> String {
         let _ = writeln!(out, "use crate::error::AppError;");
     }
 
-    let mut imported_entities = BTreeSet::new();
+    let mut imported_items = BTreeSet::new();
     for op in &spec.operations {
         if let Some(ref ent) = op.input_entity {
-            imported_entities.insert(ent.clone());
+            imported_items.insert(ent.clone());
         }
         for e in &spec.entities {
             if op.output_type == e.name || output_type_mentions_entity(&op.output_type, &e.name) {
-                imported_entities.insert(e.name.clone());
+                imported_items.insert(e.name.clone());
             }
         }
     }
-    if !imported_entities.is_empty() {
-        let list: Vec<String> = imported_entities.into_iter().collect();
+    if has_usable_rels {
+        imported_items.insert("DomainStore".to_string());
+        for ent in &struct_entities {
+            imported_items.insert(ent.name.clone());
+            let ent_snake = crate::rules::pascal_to_snake(&ent.name);
+            imported_items.insert(format!("apply_delete_{ent_snake}"));
+            imported_items.insert(format!("check_delete_{ent_snake}"));
+        }
+        for (fn_suffix, _, _, _, _, _, has_effect) in &usable_rels {
+            imported_items.insert(format!("validate_rel_{fn_suffix}"));
+            if *has_effect {
+                imported_items.insert(format!("apply_rel_{fn_suffix}"));
+                imported_items.insert(format!("reverse_rel_{fn_suffix}"));
+            }
+        }
+    }
+    if !imported_items.is_empty() {
+        let list: Vec<String> = imported_items.into_iter().collect();
         let _ = writeln!(out, "use crate::models::{{{}}};", list.join(", "));
     }
     if !out.is_empty() {
@@ -694,12 +1407,215 @@ fn render_operations_rs(spec: &BlueprintSpec) -> String {
     }
 
     let _ = writeln!(out, "// [GENERATED-START: operations_signatures]");
-    if !has_ops {
+    if !has_ops && !has_usable_rels {
         let _ = writeln!(out, "// No operations defined in blueprint.");
     }
     for op in &spec.operations {
         render_single_operation(&mut out, spec, op);
     }
+
+    if has_usable_rels {
+        for ent in &struct_entities {
+            let ent_snake = crate::rules::pascal_to_snake(&ent.name);
+            let ent_field = entity_store_field_name(&ent.name);
+            let out_rels: Vec<_> = usable_rels
+                .iter()
+                .filter(|(_, _, s, _, _, _, _)| s.name == ent.name)
+                .collect();
+            let eff_out_rels: Vec<_> = out_rels
+                .iter()
+                .copied()
+                .filter(|(_, _, _, _, _, _, has_eff)| *has_eff)
+                .collect();
+
+            let _ = writeln!(
+                out,
+                "pub fn create_{ent_snake}_record(store: &mut DomainStore, config: &RuntimeConfig, input: {}) -> Result<usize, AppError> {{",
+                ent.name
+            );
+            let _ = writeln!(out, "    input.validate(config)?;");
+            for (fn_suffix, _, _, tgt_ent, _, _, _) in &out_rels {
+                let tgt_field_name = entity_store_field_name(&tgt_ent.name);
+                let _ = writeln!(
+                    out,
+                    "    validate_rel_{fn_suffix}(&input, &store.{tgt_field_name})?;"
+                );
+            }
+            if eff_out_rels.is_empty() {
+                let _ = writeln!(out, "    store.{ent_field}.push(input);");
+                let _ = writeln!(out, "    Ok(store.{ent_field}.len().saturating_sub(1))");
+            } else {
+                let _ = writeln!(out, "    let mut trial = store.clone();");
+                for (fn_suffix, _, _, tgt_ent, src_field, tgt_field, _) in &eff_out_rels {
+                    let tgt_field_name = entity_store_field_name(&tgt_ent.name);
+                    let (src_present, match_expr) =
+                        render_relation_match_expr("source", src_field, "target", tgt_field);
+                    let _ = writeln!(out, "    {{");
+                    let _ = writeln!(out, "        let source = &input;");
+                    let _ = writeln!(out, "        if {src_present} {{");
+                    let _ = writeln!(
+                        out,
+                        "            if let Some(target) = trial.{tgt_field_name}.iter_mut().find(|target| {match_expr}) {{"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "                apply_rel_{fn_suffix}(source, target)?;"
+                    );
+                    let _ = writeln!(out, "            }}");
+                    let _ = writeln!(out, "        }}");
+                    let _ = writeln!(out, "    }}");
+                }
+                let _ = writeln!(out, "    trial.{ent_field}.push(input);");
+                let _ = writeln!(out, "    *store = trial;");
+                let _ = writeln!(out, "    Ok(store.{ent_field}.len().saturating_sub(1))");
+            }
+            let _ = writeln!(out, "}}\n");
+
+            let _ = writeln!(
+                out,
+                "pub fn update_{ent_snake}_record(store: &mut DomainStore, config: &RuntimeConfig, idx: usize, input: {}) -> Result<(), AppError> {{",
+                ent.name
+            );
+            let _ = writeln!(out, "    input.validate(config)?;");
+            let _ = writeln!(
+                out,
+                "    if idx >= store.{ent_field}.len() {{ return Err(AppError::Validation(\"{} index out of bounds\".to_string())); }}",
+                ent.name
+            );
+            if out_rels.is_empty() {
+                let _ = writeln!(out, "    store.{ent_field}[idx] = input;");
+                let _ = writeln!(out, "    Ok(())");
+            } else {
+                let _ = writeln!(out, "    let mut trial = store.clone();");
+                if !eff_out_rels.is_empty() {
+                    let _ = writeln!(out, "    let prev = trial.{ent_field}[idx].clone();");
+                    for (fn_suffix, _, _, tgt_ent, src_field, tgt_field, _) in &eff_out_rels {
+                        let tgt_field_name = entity_store_field_name(&tgt_ent.name);
+                        let (src_present, match_expr) =
+                            render_relation_match_expr("source", src_field, "target", tgt_field);
+                        let _ = writeln!(out, "    {{");
+                        let _ = writeln!(out, "        let source = &prev;");
+                        let _ = writeln!(out, "        if {src_present} {{");
+                        let _ = writeln!(
+                            out,
+                            "            if let Some(target) = trial.{tgt_field_name}.iter_mut().find(|target| {match_expr}) {{"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "                reverse_rel_{fn_suffix}(source, target)?;"
+                        );
+                        let _ = writeln!(out, "            }}");
+                        let _ = writeln!(out, "        }}");
+                        let _ = writeln!(out, "    }}");
+                    }
+                }
+                for (fn_suffix, _, _, tgt_ent, _, _, _) in &out_rels {
+                    let tgt_field_name = entity_store_field_name(&tgt_ent.name);
+                    let _ = writeln!(
+                        out,
+                        "    validate_rel_{fn_suffix}(&input, &trial.{tgt_field_name})?;"
+                    );
+                }
+                for (fn_suffix, _, _, tgt_ent, src_field, tgt_field, _) in &eff_out_rels {
+                    let tgt_field_name = entity_store_field_name(&tgt_ent.name);
+                    let (src_present, match_expr) =
+                        render_relation_match_expr("source", src_field, "target", tgt_field);
+                    let _ = writeln!(out, "    {{");
+                    let _ = writeln!(out, "        let source = &input;");
+                    let _ = writeln!(out, "        if {src_present} {{");
+                    let _ = writeln!(
+                        out,
+                        "            if let Some(target) = trial.{tgt_field_name}.iter_mut().find(|target| {match_expr}) {{"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "                apply_rel_{fn_suffix}(source, target)?;"
+                    );
+                    let _ = writeln!(out, "            }}");
+                    let _ = writeln!(out, "        }}");
+                    let _ = writeln!(out, "    }}");
+                }
+                let _ = writeln!(out, "    trial.{ent_field}[idx] = input;");
+                let _ = writeln!(out, "    *store = trial;");
+                let _ = writeln!(out, "    Ok(())");
+            }
+            let _ = writeln!(out, "}}\n");
+
+            let _ = writeln!(
+                out,
+                "pub fn delete_{ent_snake}_record(store: &mut DomainStore, config: &RuntimeConfig, idx: usize) -> Result<usize, AppError> {{"
+            );
+            let _ = writeln!(out, "    config.validate()?;");
+            let _ = writeln!(out, "    let _ = check_delete_{ent_snake}(store, idx)?;");
+            let _ = writeln!(out, "    apply_delete_{ent_snake}(store, idx)");
+            let _ = writeln!(out, "}}\n");
+        }
+
+        for op in &spec.operations {
+            let Some(ref ent_name) = op.input_entity else {
+                continue;
+            };
+            let Some(ent) = struct_entities.iter().find(|e| e.name == *ent_name) else {
+                continue;
+            };
+            let ent_snake = crate::rules::pascal_to_snake(&ent.name);
+            let mut sig_args = vec![
+                "store: &mut DomainStore".to_string(),
+                "config: &RuntimeConfig".to_string(),
+                "target_idx: Option<usize>".to_string(),
+                format!("input: &{}", ent.name),
+            ];
+            let mut call_args = vec!["config".to_string(), "input".to_string()];
+            for param in &op.params {
+                let ty = match param.param_type {
+                    FieldType::String => "&str".to_string(),
+                    _ => param.param_type.to_rust_type(),
+                };
+                sig_args.push(format!("{}: {ty}", param.name));
+                call_args.push(param.name.clone());
+            }
+
+            let _ = writeln!(
+                out,
+                "pub fn {}_in_store({}) -> Result<{}, AppError> {{",
+                op.name,
+                sig_args.join(", "),
+                op.output_type
+            );
+            if op.name.starts_with("create_") || op.name.starts_with("add_") {
+                let _ = writeln!(out, "    let _ = target_idx;");
+                let _ = writeln!(
+                    out,
+                    "    let _ = create_{ent_snake}_record(store, config, input.clone())?;"
+                );
+            } else if op.name.starts_with("update_") || op.name.starts_with("edit_") {
+                let _ = writeln!(
+                    out,
+                    "    update_{ent_snake}_record(store, config, target_idx.unwrap_or(0), input.clone())?;"
+                );
+            } else if op.name.starts_with("delete_") || op.name.starts_with("remove_") {
+                let _ = writeln!(
+                    out,
+                    "    let _ = delete_{ent_snake}_record(store, config, target_idx.unwrap_or(0))?;"
+                );
+            } else {
+                let _ = writeln!(out, "    let _ = target_idx;");
+                for (fn_suffix, _, src_ent, tgt_ent, _, _, _) in &usable_rels {
+                    if src_ent.name == ent.name {
+                        let tgt_field_name = entity_store_field_name(&tgt_ent.name);
+                        let _ = writeln!(
+                            out,
+                            "    validate_rel_{fn_suffix}(input, &store.{tgt_field_name})?;"
+                        );
+                    }
+                }
+                let _ = writeln!(out, "    let _ = store;");
+            }
+            let _ = writeln!(out, "    {}({})", op.name, call_args.join(", "));
+            let _ = writeln!(out, "}}\n");
+        }
+    }
+
     let _ = writeln!(out, "// [GENERATED-END: operations_signatures]");
     out
 }
@@ -800,21 +1716,114 @@ fn render_lib_rs(spec: &BlueprintSpec) -> String {
     out
 }
 
+fn default_param_expr(ft: &FieldType) -> String {
+    match ft {
+        FieldType::String => "\"\"".to_string(),
+        FieldType::U64 => "0u64".to_string(),
+        FieldType::I64 => "0i64".to_string(),
+        FieldType::F64 => "0.0f64".to_string(),
+        FieldType::Bool => "false".to_string(),
+        FieldType::Option(_) => "None".to_string(),
+        FieldType::Vec(_) => "Vec::new()".to_string(),
+    }
+}
+
 fn render_main_rs(spec: &BlueprintSpec, is_modular: bool) -> String {
     let mut out = render_lint_header(spec);
+    let usable_rels = usable_struct_relations(spec);
+    let has_usable_rels = !usable_rels.is_empty();
+    let struct_entities: Vec<&EntitySpec> = spec
+        .entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::Struct)
+        .collect();
+    let enum_entities: Vec<&EntitySpec> = spec
+        .entities
+        .iter()
+        .filter(|e| e.kind == EntityKind::Enum)
+        .collect();
+
     if is_modular {
         let crate_name = &spec.project.name;
         let _ = writeln!(out, "use {crate_name}::config::RuntimeConfig;");
-        let _ = writeln!(out, "use {crate_name}::error::AppError;\n");
+        let _ = writeln!(out, "use {crate_name}::error::AppError;");
+        if has_usable_rels {
+            let mut m_imports = vec!["DomainStore".to_string()];
+            for ent in &struct_entities {
+                m_imports.push(ent.name.clone());
+            }
+            m_imports.sort();
+            m_imports.dedup();
+            let _ = writeln!(
+                out,
+                "use {crate_name}::models::{{{}}};",
+                m_imports.join(", ")
+            );
+            let mut o_imports = BTreeSet::new();
+            for ent in &struct_entities {
+                let s = crate::rules::pascal_to_snake(&ent.name);
+                o_imports.insert(format!("create_{s}_record"));
+                o_imports.insert(format!("update_{s}_record"));
+                o_imports.insert(format!("delete_{s}_record"));
+            }
+            for op in &spec.operations {
+                if let Some(ref ie) = op.input_entity {
+                    if struct_entities.iter().any(|e| e.name == *ie) {
+                        o_imports.insert(format!("{}_in_store", op.name));
+                    }
+                }
+            }
+            let o_list: Vec<String> = o_imports.into_iter().collect();
+            let _ = writeln!(out, "use {crate_name}::operations::{{{}}};", o_list.join(", "));
+        }
+        let _ = writeln!(out);
     } else {
         let _ = writeln!(out, "mod config;");
         let _ = writeln!(out, "mod error;");
-        let _ = writeln!(out, "#[allow(dead_code)]");
-        let _ = writeln!(out, "mod models;");
-        let _ = writeln!(out, "#[allow(dead_code)]");
-        let _ = writeln!(out, "mod operations;\n");
+        if has_usable_rels {
+            let _ = writeln!(out, "mod models;");
+            let _ = writeln!(out, "mod operations;\n");
+        } else {
+            let _ = writeln!(out, "#[allow(dead_code)]");
+            let _ = writeln!(out, "mod models;");
+            let _ = writeln!(out, "#[allow(dead_code)]");
+            let _ = writeln!(out, "mod operations;\n");
+        }
         let _ = writeln!(out, "use config::RuntimeConfig;");
-        let _ = writeln!(out, "use error::AppError;\n");
+        let _ = writeln!(out, "use error::AppError;");
+        if has_usable_rels {
+            let mut m_imports = vec!["DomainStore".to_string()];
+            for ent in &struct_entities {
+                m_imports.push(ent.name.clone());
+            }
+            for ent in &enum_entities {
+                m_imports.push(ent.name.clone());
+            }
+            m_imports.sort();
+            m_imports.dedup();
+            let _ = writeln!(out, "use models::{{{}}};", m_imports.join(", "));
+            let mut o_imports = BTreeSet::new();
+            for ent in &struct_entities {
+                let s = crate::rules::pascal_to_snake(&ent.name);
+                o_imports.insert(format!("create_{s}_record"));
+                o_imports.insert(format!("update_{s}_record"));
+                o_imports.insert(format!("delete_{s}_record"));
+            }
+            for op in &spec.operations {
+                if op
+                    .input_entity
+                    .as_deref()
+                    .is_some_and(|ie| struct_entities.iter().any(|e| e.name == ie))
+                {
+                    o_imports.insert(format!("{}_in_store", op.name));
+                } else {
+                    o_imports.insert(op.name.clone());
+                }
+            }
+            let o_list: Vec<String> = o_imports.into_iter().collect();
+            let _ = writeln!(out, "use operations::{{{}}};", o_list.join(", "));
+        }
+        let _ = writeln!(out);
     }
 
     let _ = writeln!(out, "// [GENERATED-START: main_entrypoint]");
@@ -853,6 +1862,72 @@ fn render_main_rs(spec: &BlueprintSpec, is_modular: bool) -> String {
             let _ = writeln!(out, "        // Bounded deterministic simulation step");
             let _ = writeln!(out, "    }}");
         }
+    }
+
+    if has_usable_rels {
+        let _ = writeln!(
+            out,
+            "    if std::env::args().any(|a| a == \"--verify-relations\") {{"
+        );
+        let _ = writeln!(out, "        let mut store = DomainStore::default();");
+        for ent in &struct_entities {
+            let s = crate::rules::pascal_to_snake(&ent.name);
+            let _ = writeln!(
+                out,
+                "        if create_{s}_record(&mut store, &config, {}::default()).is_ok() {{}}",
+                ent.name
+            );
+            let _ = writeln!(
+                out,
+                "        if update_{s}_record(&mut store, &config, 0, {}::default()).is_ok() {{}}",
+                ent.name
+            );
+        }
+        for op in &spec.operations {
+            if let Some(ref ie) = op.input_entity {
+                if struct_entities.iter().any(|e| e.name == *ie) {
+                    let mut args = vec![
+                        "&mut store".to_string(),
+                        "&config".to_string(),
+                        "None".to_string(),
+                        format!("&{ie}::default()"),
+                    ];
+                    for p in &op.params {
+                        args.push(default_param_expr(&p.param_type));
+                    }
+                    let _ = writeln!(
+                        out,
+                        "        if {}_in_store({}).is_ok() {{}}",
+                        op.name,
+                        args.join(", ")
+                    );
+                    continue;
+                }
+            }
+            if !is_modular {
+                let _ = writeln!(out, "        let _ = {};", op.name);
+            }
+        }
+        for ent in &struct_entities {
+            let s = crate::rules::pascal_to_snake(&ent.name);
+            let _ = writeln!(
+                out,
+                "        if delete_{s}_record(&mut store, &config, 0).is_ok() {{}}"
+            );
+        }
+        if !is_modular {
+            for ent in &enum_entities {
+                if let Some(first_v) = ent.variants.first() {
+                    let _ = writeln!(out, "        match {}::{first_v} {{", ent.name);
+                    for v in &ent.variants {
+                        let _ = writeln!(out, "            {}::{v} => {{}}", ent.name);
+                    }
+                    let _ = writeln!(out, "        }}");
+                }
+            }
+        }
+        let _ = writeln!(out, "        return Ok(());");
+        let _ = writeln!(out, "    }}");
     }
 
     let _ = writeln!(out, "    // [USER-CODE-START: main_run_logic]");
@@ -1298,6 +2373,7 @@ pub fn render_project_ui_html(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lan
                 entity,
                 &spec.operations,
                 &extra_ops,
+                &spec.relations,
                 ui,
                 rtl,
                 idx == 0,
@@ -1418,6 +2494,7 @@ fn render_struct_ui_section(
     entity: &EntitySpec,
     all_ops: &[OperationSpec],
     extra_ops: &[&OperationSpec],
+    relations: &[RelationSpec],
     ui: &UiLayoutSpec,
     rtl: bool,
     is_initially_active: bool,
@@ -1477,7 +2554,10 @@ fn render_struct_ui_section(
     );
     let _ = writeln!(out, "              <div class=\"form-grid\">");
     for field in &entity.fields {
-        render_field_input_html(out, &entity.name, field, rtl);
+        let rel = relations
+            .iter()
+            .find(|r| r.source_entity == entity.name && r.source_field == field.name);
+        render_field_input_html(out, &entity.name, field, rel, rtl);
     }
     let _ = writeln!(out, "              </div>");
     let _ = writeln!(out, "              <div class=\"form-actions\">");
@@ -1856,12 +2936,59 @@ fn render_enum_ui_section(
     let _ = writeln!(out, "        </section>");
 }
 
-fn render_field_input_html(out: &mut String, entity_name: &str, field: &FieldSpec, rtl: bool) {
+fn render_field_input_html(
+    out: &mut String,
+    entity_name: &str,
+    field: &FieldSpec,
+    relation: Option<&RelationSpec>,
+    rtl: bool,
+) {
     let input_id = format!("field-{}-{}", entity_name, field.name);
     let esc_id = escape_html(&input_id);
     let esc_name = escape_html(&field.name);
     let label = escape_html(&humanize_field_label(&field.name, rtl));
     let base_kind = unwrap_base_field_type(&field.field_type);
+
+    if let Some(rel) = relation {
+        let esc_src = escape_html(&rel.source_entity);
+        let esc_tgt = escape_html(&rel.target_entity);
+        let esc_tf = escape_html(&rel.target_field);
+        let req_attr = if field.required && !field.field_type.is_option() && !field.field_type.is_vec() {
+            " required"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "                <div class=\"field-group\">");
+        let _ = writeln!(
+            out,
+            "                  <label for=\"{esc_id}\">{label}</label>"
+        );
+        let _ = writeln!(
+            out,
+            "                  <select id=\"{esc_id}\" name=\"{esc_name}\" class=\"op-select relation-select\" data-relation-source=\"{esc_src}\" data-relation-field=\"{esc_name}\" data-relation-target=\"{esc_tgt}\" data-relation-target-field=\"{esc_tf}\"{req_attr}></select>"
+        );
+        let _ = writeln!(out, "                </div>");
+        return;
+    }
+
+    if field.field_type.is_vec() {
+        let placeholder = if rtl {
+            "قيم مفصولة بفاصلة"
+        } else {
+            "Comma-separated items"
+        };
+        let _ = writeln!(out, "                <div class=\"field-group\">");
+        let _ = writeln!(
+            out,
+            "                  <label for=\"{esc_id}\">{label}</label>"
+        );
+        let _ = writeln!(
+            out,
+            "                  <input id=\"{esc_id}\" name=\"{esc_name}\" type=\"text\" placeholder=\"{placeholder}\" />"
+        );
+        let _ = writeln!(out, "                </div>");
+        return;
+    }
 
     if matches!(base_kind, FieldType::Bool) {
         let _ = writeln!(out, "                <div class=\"field-group field-check\">");
@@ -2102,6 +3229,44 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
     }
     let _ = writeln!(out, "  }};");
 
+    let _ = writeln!(out, "  const RELATIONS = [");
+    for rel in &spec.relations {
+        let on_del = match rel.on_delete {
+            DeletePolicy::Restrict => "restrict",
+            DeletePolicy::Nullify => "nullify",
+            DeletePolicy::Cascade => "cascade",
+        };
+        let eff = match rel.effect {
+            RelationEffectKind::ReferenceOnly => "reference_only",
+            RelationEffectKind::DecrementTarget => "decrement_target",
+            RelationEffectKind::IncrementTarget => "increment_target",
+        };
+        let sdf = rel
+            .source_delta_field
+            .as_deref()
+            .map(|s| format!("\"{}\"", escape_js_str(s)))
+            .unwrap_or_else(|| "null".to_string());
+        let tvf = rel
+            .target_value_field
+            .as_deref()
+            .map(|s| format!("\"{}\"", escape_js_str(s)))
+            .unwrap_or_else(|| "null".to_string());
+        let _ = writeln!(
+            out,
+            "    {{ name: \"{}\", sourceEntity: \"{}\", sourceField: \"{}\", targetEntity: \"{}\", targetField: \"{}\", onDelete: \"{}\", effect: \"{}\", sourceDeltaField: {}, targetValueField: {} }},",
+            escape_js_str(&rel.name),
+            escape_js_str(&rel.source_entity),
+            escape_js_str(&rel.source_field),
+            escape_js_str(&rel.target_entity),
+            escape_js_str(&rel.target_field),
+            on_del,
+            eff,
+            sdf,
+            tvf
+        );
+    }
+    let _ = writeln!(out, "  ];");
+
     let js_runtime = r#"
   const STORAGE_KEY = 'drs_app_state_' + PROJECT_NAME;
   const ENTITY_NAMES = Object.keys(ENTITIES);
@@ -2160,6 +3325,41 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
       s = s.slice(0, f.maxLen);
     }
     return s;
+  }
+
+  function parseVecItems(rawVal, f) {
+    var list = Array.isArray(rawVal)
+      ? rawVal.map(function (v) { return String(v === undefined || v === null ? '' : v).trim(); })
+      : String(rawVal === undefined || rawVal === null ? '' : rawVal)
+          .split(/[\n,]+/)
+          .map(function (s) { return s.trim(); });
+    list = list.filter(function (s) { return s.length > 0; });
+    if (f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64') {
+      var nums = [];
+      for (var i = 0; i < list.length; i += 1) {
+        var n = Number(list[i]);
+        if (!Number.isFinite(n)) {
+          return { error: (IS_RTL ? 'رقم غير صحيح: ' : 'Invalid number: ') + (f.label || f.name) };
+        }
+        if ((f.kind === 'u64' || f.kind === 'i64') && !Number.isInteger(n)) {
+          return { error: (IS_RTL ? 'عدد صحيح فقط: ' : 'Integer only: ') + (f.label || f.name) };
+        }
+        if (f.kind === 'u64' && n < 0) {
+          return { error: (IS_RTL ? 'قيمة غير سالبة: ' : 'Non-negative: ') + (f.label || f.name) };
+        }
+        nums.push(n);
+      }
+      return { items: nums };
+    }
+    if (f.kind === 'bool') {
+      return {
+        items: list.map(function (s) {
+          var l = s.toLowerCase();
+          return l === 'true' || l === '1' || l === 'yes' || s === 'نعم';
+        })
+      };
+    }
+    return { items: list };
   }
 
   function pickSeedSamples(entityName) {
@@ -2253,6 +3453,16 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
 
   function defaultFieldValue(f, idx) {
     var key = f.name;
+    if (f.isVec) {
+      var seedItem;
+      if (f.kind === 'bool') seedItem = idx < 2;
+      else if (f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64') seedItem = clampNumber((idx + 1) * 10, f);
+      else seedItem = fitString((f.label || (IS_RTL ? 'عنصر' : 'Tag')) + ' ' + String(idx + 1), f);
+      var targetLen = f.minLen !== null && f.minLen > 1 ? f.minLen : 1;
+      var arr = [];
+      for (var k = 0; k < targetLen; k += 1) arr.push(seedItem);
+      return arr;
+    }
     if (f.kind === 'bool') return idx < 2;
     if (f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64') {
       if (key === 'id') return clampNumber(idx + 1, f);
@@ -2280,7 +3490,10 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
       fields.forEach(function (f) {
         var key = f.name;
         if (Object.prototype.hasOwnProperty.call(sample, key)) {
-          if (f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64') {
+          if (f.isVec) {
+            var vecRes = parseVecItems(sample[key], f);
+            rec[key] = vecRes.items || [];
+          } else if (f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64') {
             rec[key] = clampNumber(Number(sample[key]), f);
           } else if (f.kind === 'bool') {
             rec[key] = Boolean(sample[key]);
@@ -2295,6 +3508,60 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
     });
   }
 
+  function reconcileSeedRelations() {
+    if (RELATIONS.length === 0) return;
+    RELATIONS.forEach(function (rel) {
+      var targetRows = state.records[rel.targetEntity] || [];
+      var sourceRows = state.records[rel.sourceEntity] || [];
+      if (targetRows.length === 0 || sourceRows.length === 0) return;
+      sourceRows.forEach(function (row, idx) {
+        var cur = row[rel.sourceField];
+        var curKey = cur === undefined || cur === null ? '' : String(cur).trim();
+        var exists = curKey !== '' && targetRows.some(function (t) {
+          return String(t[rel.targetField] === undefined || t[rel.targetField] === null ? '' : t[rel.targetField]).trim() === curKey;
+        });
+        if (!exists) {
+          var chosen = targetRows[idx % targetRows.length];
+          row[rel.sourceField] = chosen[rel.targetField];
+        }
+      });
+    });
+
+    ENTITY_NAMES.forEach(function (entityName) {
+      var outRels = RELATIONS.filter(function (r) { return r.sourceEntity === entityName; });
+      if (outRels.length === 0) return;
+      var srcFields = ENTITIES[entityName] || [];
+      var rows = state.records[entityName] || [];
+      rows.forEach(function (row) {
+        outRels.forEach(function (rel) {
+          if (rel.effect === 'decrement_target' && rel.sourceDeltaField && rel.targetValueField) {
+            var targetRows = state.records[rel.targetEntity] || [];
+            var srcDeltaDef = srcFields.find(function (f) { return f.name === rel.sourceDeltaField; });
+            var tgtValDef = (ENTITIES[rel.targetEntity] || []).find(function (f) { return f.name === rel.targetValueField; });
+            var minNeed = srcDeltaDef && srcDeltaDef.rangeMin !== null ? Math.max(0, srcDeltaDef.rangeMin) : 0;
+            var curDelta = Number(row[rel.sourceDeltaField] || 0);
+            if (!Number.isFinite(curDelta) || curDelta < 0) curDelta = 0;
+
+            var tgtRow = findTargetRowByKey(rel.targetEntity, rel.targetField, row[rel.sourceField]);
+            var avail = tgtRow ? Number(tgtRow[rel.targetValueField] || 0) : 0;
+            if (!tgtRow || avail < curDelta) {
+              var alt = targetRows.find(function (t) { return Number(t[rel.targetValueField] || 0) >= curDelta; });
+              if (alt) {
+                row[rel.sourceField] = alt[rel.targetField];
+              } else if (tgtRow && avail >= minNeed) {
+                row[rel.sourceDeltaField] = srcDeltaDef ? clampNumber(avail, srcDeltaDef) : avail;
+              } else if (tgtRow && minNeed > 0) {
+                var bumped = Math.max(avail, Math.max(curDelta, minNeed));
+                tgtRow[rel.targetValueField] = tgtValDef ? clampNumber(bumped, tgtValDef) : bumped;
+              }
+            }
+          }
+        });
+        applyRelationSideEffects(entityName, row, true, null);
+      });
+    });
+  }
+
   function resetAllSeedData(notify) {
     state.nextUid = 1;
     ENTITY_NAMES.forEach(function (name) {
@@ -2305,6 +3572,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
       state.sortBy[name] = null;
       state.editingUid[name] = null;
     });
+    reconcileSeedRelations();
     safeWriteStorage();
     renderAll();
     if (notify) {
@@ -2328,6 +3596,8 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
             fields.forEach(function (f) {
               if (!Object.prototype.hasOwnProperty.call(copy, f.name)) {
                 copy[f.name] = defaultFieldValue(f, idx);
+              } else if (f.isVec && !Array.isArray(copy[f.name])) {
+                copy[f.name] = parseVecItems(copy[f.name], f).items || [];
               }
             });
             return copy;
@@ -2389,6 +3659,9 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
   }
 
   function formatCellValue(field, value) {
+    if (field.isVec && Array.isArray(value)) {
+      return value.join(', ');
+    }
     if (field.kind === 'bool') {
       if (IS_RTL) return value ? 'نعم' : 'لا';
       return value ? 'Yes' : 'No';
@@ -2588,12 +3861,61 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
     });
   }
 
+  function syncRelationSelects() {
+    document.querySelectorAll('select.relation-select').forEach(function (sel) {
+      var srcEntity = sel.getAttribute('data-relation-source') || '';
+      var srcField = sel.getAttribute('data-relation-field') || '';
+      var targetEntity = sel.getAttribute('data-relation-target') || '';
+      var targetField = sel.getAttribute('data-relation-target-field') || '';
+      var rel = RELATIONS.find(function (r) {
+        return r.sourceEntity === srcEntity && r.sourceField === srcField;
+      });
+      var rows = state.records[targetEntity] || [];
+      var fields = ENTITIES[targetEntity] || [];
+      var displayField = fields.find(function (f) {
+        return f.kind === 'string' && f.name !== targetField;
+      }) || fields.find(function (f) { return f.kind === 'string'; }) || fields[0];
+      var prevVal = sel.value;
+      sel.textContent = '';
+
+      var placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = IS_RTL ? '-- اختر --' : '-- Select --';
+      sel.appendChild(placeholder);
+
+      rows.forEach(function (row, idx) {
+        var optVal = row[targetField] === undefined || row[targetField] === null ? '' : String(row[targetField]);
+        if (!optVal) return;
+        var opt = document.createElement('option');
+        opt.value = optVal;
+        var labelText = displayField ? String(row[displayField.name] || '').trim() : '';
+        if (!labelText || labelText === optVal) {
+          labelText = optVal;
+        } else {
+          labelText = labelText + ' (' + optVal + ')';
+        }
+        if (rel && rel.targetValueField && Object.prototype.hasOwnProperty.call(row, rel.targetValueField)) {
+          labelText = labelText + ' [' + formatNumber(Number(row[rel.targetValueField] || 0)) + ']';
+        }
+        opt.textContent = labelText || ('#' + String(idx + 1));
+        sel.appendChild(opt);
+      });
+
+      if (prevVal && Array.from(sel.options).some(function (o) { return o.value === prevVal; })) {
+        sel.value = prevVal;
+      } else {
+        sel.value = '';
+      }
+    });
+  }
+
   function startEditRecord(entityName, uid) {
     var rows = state.records[entityName] || [];
     var row = rows.find(function (r) { return r._uid === uid; });
     var form = document.querySelector('.entity-form[data-entity="' + entityName + '"]');
     if (!row || !form) return;
 
+    syncRelationSelects();
     state.editingUid[entityName] = uid;
     form.classList.remove('is-collapsed');
     form.classList.add('is-editing');
@@ -2605,8 +3927,21 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
     fields.forEach(function (f) {
       var input = form.elements.namedItem(f.name);
       if (!input) return;
-      if (f.kind === 'bool') input.checked = Boolean(row[f.name]);
-      else input.value = row[f.name] === undefined || row[f.name] === null ? '' : String(row[f.name]);
+      if (f.kind === 'bool' && !f.isVec) {
+        input.checked = Boolean(row[f.name]);
+      } else {
+        var rawVal = row[f.name];
+        var strVal = Array.isArray(rawVal)
+          ? rawVal.join(', ')
+          : (rawVal === undefined || rawVal === null ? '' : String(rawVal));
+        if (input.tagName === 'SELECT' && strVal && !Array.from(input.options).some(function (o) { return o.value === strVal; })) {
+          var fallbackOpt = document.createElement('option');
+          fallbackOpt.value = strVal;
+          fallbackOpt.textContent = strVal;
+          input.appendChild(fallbackOpt);
+        }
+        input.value = strVal;
+      }
     });
 
     var singular = (ENTITY_LABELS[entityName] && ENTITY_LABELS[entityName].singular) || entityName;
@@ -2625,7 +3960,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
       fbEl.textContent = '';
     }
     setActiveNav('entity:' + entityName);
-    var firstInput = form.querySelector('input');
+    var firstInput = form.querySelector('input, select');
     if (firstInput) firstInput.focus();
   }
 
@@ -2647,20 +3982,206 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
     if (cancelBtn) cancelBtn.classList.add('is-hidden');
   }
 
+  function findTargetRowByKey(targetEntity, targetField, keyVal) {
+    var needle = keyVal === undefined || keyVal === null ? '' : String(keyVal).trim();
+    if (!needle) return null;
+    var rows = state.records[targetEntity] || [];
+    return rows.find(function (t) {
+      var tv = t[targetField] === undefined || t[targetField] === null ? '' : String(t[targetField]).trim();
+      return tv === needle;
+    }) || null;
+  }
+
   function deleteRecordWithUndo(entityName, uid) {
     var rows = state.records[entityName] || [];
     var idx = rows.findIndex(function (r) { return r._uid === uid; });
     if (idx === -1) return;
-    var removed = rows.splice(idx, 1)[0];
-    if (state.editingUid[entityName] === uid) cancelEditRecord(entityName);
+    var candidate = rows[idx];
+
+    function nodeKey(e, u) {
+      return e + ':' + String(u);
+    }
+
+    // Phase 1a: Multi-level BFS across cascade incoming edges with visited cycle guard
+    var visited = {};
+    var deleteQueue = [{ entity: entityName, uid: uid, row: candidate }];
+    visited[nodeKey(entityName, uid)] = true;
+    var qCursor = 0;
+
+    while (qCursor < deleteQueue.length) {
+      var curNode = deleteQueue[qCursor];
+      qCursor += 1;
+      var incCascade = RELATIONS.filter(function (r) {
+        return r.targetEntity === curNode.entity && r.onDelete === 'cascade';
+      });
+      incCascade.forEach(function (rel) {
+        var targetKey = curNode.row[rel.targetField] === undefined || curNode.row[rel.targetField] === null
+          ? ''
+          : String(curNode.row[rel.targetField]).trim();
+        if (!targetKey) return;
+        (state.records[rel.sourceEntity] || []).forEach(function (c) {
+          var cv = c[rel.sourceField] === undefined || c[rel.sourceField] === null ? '' : String(c[rel.sourceField]).trim();
+          if (cv === targetKey && !visited[nodeKey(rel.sourceEntity, c._uid)]) {
+            visited[nodeKey(rel.sourceEntity, c._uid)] = true;
+            deleteQueue.push({ entity: rel.sourceEntity, uid: c._uid, row: c });
+          }
+        });
+      });
+    }
+
+    // Phase 1b: Restrict guard across ALL nodes in deleteQueue (ignoring rows already queued for cascade deletion)
+    for (var qi = 0; qi < deleteQueue.length; qi += 1) {
+      var checkNode = deleteQueue[qi];
+      var incRestrict = RELATIONS.filter(function (r) {
+        return r.targetEntity === checkNode.entity && r.onDelete === 'restrict';
+      });
+      for (var ri = 0; ri < incRestrict.length; ri += 1) {
+        var rRel = incRestrict[ri];
+        var tKey = checkNode.row[rRel.targetField] === undefined || checkNode.row[rRel.targetField] === null
+          ? ''
+          : String(checkNode.row[rRel.targetField]).trim();
+        if (!tKey) continue;
+        var blockingCount = (state.records[rRel.sourceEntity] || []).filter(function (c) {
+          if (visited[nodeKey(rRel.sourceEntity, c._uid)]) return false;
+          var cv = c[rRel.sourceField] === undefined || c[rRel.sourceField] === null ? '' : String(c[rRel.sourceField]).trim();
+          return cv === tKey;
+        }).length;
+        if (blockingCount > 0) {
+          showToast(
+            (IS_RTL ? 'لا يمكن الحذف لوجود سجلات مرتبطة (' : 'Cannot delete: referenced by ')
+            + String(blockingCount)
+            + (IS_RTL ? ')' : ' record(s)')
+          );
+          return;
+        }
+      }
+    }
+
+    // Phase 1c: Aggregate numeric reversals on third-party surviving targets and validate bounds BEFORE mutation
+    var targetAggMap = {};
+    var targetAggList = [];
+    deleteQueue.forEach(function (delNode) {
+      var outRels = RELATIONS.filter(function (r) { return r.sourceEntity === delNode.entity; });
+      outRels.forEach(function (rel) {
+        if ((rel.effect !== 'decrement_target' && rel.effect !== 'increment_target') || !rel.sourceDeltaField || !rel.targetValueField) return;
+        var tgtRow = findTargetRowByKey(rel.targetEntity, rel.targetField, delNode.row[rel.sourceField]);
+        if (!tgtRow || visited[nodeKey(rel.targetEntity, tgtRow._uid)]) return;
+        var delta = Number(delNode.row[rel.sourceDeltaField] || 0);
+        if (!Number.isFinite(delta) || delta === 0) return;
+        var aggKey = nodeKey(rel.targetEntity, tgtRow._uid) + ':' + rel.targetValueField;
+        var adj = rel.effect === 'decrement_target' ? delta : -delta;
+        if (!targetAggMap[aggKey]) {
+          targetAggMap[aggKey] = {
+            targetEntity: rel.targetEntity,
+            row: tgtRow,
+            field: rel.targetValueField,
+            netAdj: 0,
+            hasDecrementReversal: false
+          };
+          targetAggList.push(targetAggMap[aggKey]);
+        }
+        targetAggMap[aggKey].netAdj += adj;
+        if (rel.effect === 'decrement_target') targetAggMap[aggKey].hasDecrementReversal = true;
+      });
+    });
+
+    for (var ai = 0; ai < targetAggList.length; ai += 1) {
+      var agg = targetAggList[ai];
+      var curVal = Number(agg.row[agg.field] || 0);
+      var nextVal = curVal + agg.netAdj;
+      var tgtFieldDef = (ENTITIES[agg.targetEntity] || []).find(function (f) { return f.name === agg.field; });
+      if (tgtFieldDef && tgtFieldDef.kind === 'u64' && nextVal < 0) {
+        showToast(IS_RTL ? 'تعذر الحذف: رصيد الكيان المرتبط سيصبح سالباً' : 'Cannot delete: linked balance would become negative');
+        return;
+      }
+      if (tgtFieldDef && tgtFieldDef.rangeMin !== null && nextVal < tgtFieldDef.rangeMin) {
+        showToast(IS_RTL ? 'تعذر الحذف: رصيد الكيان المرتبط أقل من الحد الأدنى' : 'Cannot delete: linked balance below minimum');
+        return;
+      }
+      if (tgtFieldDef && tgtFieldDef.rangeMax !== null && nextVal > tgtFieldDef.rangeMax) {
+        showToast(IS_RTL ? 'تعذر الحذف: رصيد الكيان المرتبط يتجاوز الحد الأقصى' : 'Cannot delete: linked balance exceeds maximum');
+        return;
+      }
+      agg.nextVal = tgtFieldDef ? clampNumber(nextVal, tgtFieldDef) : nextVal;
+    }
+
+    // Phase 2: Commit nullify, target delta reversals, and queued record removals with full Undo support
+    var nullified = [];
+    var seenNullify = {};
+    deleteQueue.forEach(function (delNode) {
+      var incNullify = RELATIONS.filter(function (r) {
+        return r.targetEntity === delNode.entity && r.onDelete === 'nullify';
+      });
+      incNullify.forEach(function (rel) {
+        var targetKey = delNode.row[rel.targetField] === undefined || delNode.row[rel.targetField] === null
+          ? ''
+          : String(delNode.row[rel.targetField]).trim();
+        if (!targetKey) return;
+        var childRows = state.records[rel.sourceEntity] || [];
+        var srcFieldDef = (ENTITIES[rel.sourceEntity] || []).find(function (f) { return f.name === rel.sourceField; });
+        var emptyVal = (srcFieldDef && (srcFieldDef.kind === 'u64' || srcFieldDef.kind === 'i64' || srcFieldDef.kind === 'f64') && !srcFieldDef.isOption) ? 0 : '';
+        childRows.forEach(function (c) {
+          if (visited[nodeKey(rel.sourceEntity, c._uid)]) return;
+          var cv = c[rel.sourceField] === undefined || c[rel.sourceField] === null ? '' : String(c[rel.sourceField]).trim();
+          var nKey = nodeKey(rel.sourceEntity, c._uid) + ':' + rel.sourceField;
+          if (cv === targetKey && !seenNullify[nKey]) {
+            seenNullify[nKey] = true;
+            nullified.push({ row: c, field: rel.sourceField, prevVal: c[rel.sourceField] });
+            c[rel.sourceField] = emptyVal;
+          }
+        });
+      });
+    });
+
+    var restoredTargetDeltas = [];
+    targetAggList.forEach(function (agg) {
+      var prevTargetVal = agg.row[agg.field];
+      var prevActive = Object.prototype.hasOwnProperty.call(agg.row, 'is_active') ? agg.row.is_active : undefined;
+      agg.row[agg.field] = agg.nextVal;
+      if (prevActive !== undefined && agg.hasDecrementReversal && Number(agg.nextVal) > 0) {
+        agg.row.is_active = true;
+      }
+      restoredTargetDeltas.push({
+        row: agg.row,
+        field: agg.field,
+        prevVal: prevTargetVal,
+        prevActive: prevActive
+      });
+    });
+
+    var removedEntries = [];
+    ENTITY_NAMES.forEach(function (eName) {
+      var list = state.records[eName] || [];
+      for (var i = list.length - 1; i >= 0; i -= 1) {
+        if (visited[nodeKey(eName, list[i]._uid)]) {
+          var rem = list.splice(i, 1)[0];
+          if (state.editingUid[eName] === rem._uid) {
+            cancelEditRecord(eName);
+          }
+          removedEntries.push({ entity: eName, index: i, row: rem });
+        }
+      }
+    });
+
     safeWriteStorage();
     renderAll();
 
     showToast(IS_RTL ? 'تم الحذف' : 'Deleted', function () {
-      var list = state.records[entityName] || [];
-      var insertAt = Math.min(idx, list.length);
-      list.splice(insertAt, 0, removed);
-      state.lastUpdatedUid[entityName] = removed._uid;
+      for (var k = removedEntries.length - 1; k >= 0; k -= 1) {
+        var rEntry = removedEntries[k];
+        var rList = state.records[rEntry.entity] || [];
+        rList.splice(Math.min(rEntry.index, rList.length), 0, rEntry.row);
+      }
+      nullified.forEach(function (entry) {
+        entry.row[entry.field] = entry.prevVal;
+      });
+      restoredTargetDeltas.forEach(function (adj) {
+        adj.row[adj.field] = adj.prevVal;
+        if (adj.prevActive !== undefined) {
+          adj.row.is_active = adj.prevActive;
+        }
+      });
+      state.lastUpdatedUid[entityName] = candidate._uid;
       safeWriteStorage();
       renderAll();
       showToast(IS_RTL ? 'تم التراجع' : 'Restored');
@@ -2894,6 +4415,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
     renderKpiStrip();
     renderOverviewPanel();
     populateOperationSelects();
+    syncRelationSelects();
   }
 
   function setActiveNav(target) {
@@ -2908,9 +4430,135 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
     });
   }
 
-  function applyOrderInventorySideEffects(entityName, record, isNew) {
-    if (!isNew) return null;
-    if (entityName.toLowerCase().indexOf('order') === -1) return null;
+  function applyRelationSideEffects(entityName, record, isNew, prevRecord) {
+    var matchingRels = RELATIONS.filter(function (r) { return r.sourceEntity === entityName; });
+    if (matchingRels.length > 0) {
+      var srcFields = ENTITIES[entityName] || [];
+      var plan = [];
+
+      for (var i = 0; i < matchingRels.length; i += 1) {
+        var rel = matchingRels[i];
+        var fDef = srcFields.find(function (f) { return f.name === rel.sourceField; });
+        var rawKey = record[rel.sourceField];
+        var keyStr = rawKey === undefined || rawKey === null ? '' : String(rawKey).trim();
+        if (!keyStr) {
+          if (fDef && fDef.required && !fDef.isOption) {
+            return { error: IS_RTL ? 'يرجى اختيار العنصر المرتبط' : 'Select a linked record' };
+          }
+          continue;
+        }
+        var targetRow = findTargetRowByKey(rel.targetEntity, rel.targetField, keyStr);
+        if (!targetRow) {
+          return { error: IS_RTL ? 'السجل المرتبط غير موجود' : 'Referenced record not found' };
+        }
+
+        var oldTargetRow = null;
+        var oldDelta = 0;
+        if (!isNew && prevRecord) {
+          var prevKey = prevRecord[rel.sourceField];
+          if (prevKey !== undefined && prevKey !== null && String(prevKey).trim() !== '') {
+            oldTargetRow = findTargetRowByKey(rel.targetEntity, rel.targetField, prevKey);
+          }
+          if (rel.sourceDeltaField) {
+            oldDelta = Number(prevRecord[rel.sourceDeltaField] || 0);
+            if (!Number.isFinite(oldDelta)) oldDelta = 0;
+          }
+        }
+
+        if ((rel.effect === 'decrement_target' || rel.effect === 'increment_target') && rel.sourceDeltaField && rel.targetValueField) {
+          var newDelta = Number(record[rel.sourceDeltaField] || 0);
+          if (!Number.isFinite(newDelta) || newDelta < 0) {
+            return { error: IS_RTL ? 'الكمية غير صالحة' : 'Invalid amount' };
+          }
+          if (rel.effect === 'decrement_target') {
+            if (oldTargetRow && oldTargetRow === targetRow) {
+              var netNeed = newDelta - oldDelta;
+              var curAvail = Number(targetRow[rel.targetValueField] || 0);
+              if (netNeed > 0 && curAvail < netNeed) {
+                return {
+                  error: IS_RTL
+                    ? 'الكمية المتوفرة غير كافية (' + String(curAvail) + ')'
+                    : 'Insufficient available amount (' + String(curAvail) + ')'
+                };
+              }
+            } else {
+              var avail = Number(targetRow[rel.targetValueField] || 0);
+              if (avail < newDelta) {
+                return {
+                  error: IS_RTL
+                    ? 'الكمية المتوفرة غير كافية (' + String(avail) + ')'
+                    : 'Insufficient available amount (' + String(avail) + ')'
+                };
+              }
+            }
+          } else if (rel.effect === 'increment_target') {
+            var tgtFieldInc = (ENTITIES[rel.targetEntity] || []).find(function (f) { return f.name === rel.targetValueField; });
+            if (tgtFieldInc && tgtFieldInc.kind === 'u64' && oldTargetRow && oldTargetRow !== targetRow) {
+              if (Number(oldTargetRow[rel.targetValueField] || 0) < oldDelta) {
+                return { error: IS_RTL ? 'تعذر تعديل المرجع السابق' : 'Cannot revert previous target' };
+              }
+            }
+          }
+          plan.push({
+            rel: rel,
+            targetRow: targetRow,
+            oldTargetRow: oldTargetRow,
+            newDelta: newDelta,
+            oldDelta: oldDelta
+          });
+        } else {
+          plan.push({ rel: rel, targetRow: targetRow, oldTargetRow: oldTargetRow, newDelta: 0, oldDelta: 0 });
+        }
+      }
+
+      var mutatedTarget = null;
+      plan.forEach(function (step) {
+        var r = step.rel;
+        if ((r.effect === 'decrement_target' || r.effect === 'increment_target') && r.targetValueField) {
+          var tgtField = (ENTITIES[r.targetEntity] || []).find(function (f) { return f.name === r.targetValueField; });
+          if (step.oldTargetRow && step.oldTargetRow === step.targetRow) {
+            var diff = step.newDelta - step.oldDelta;
+            var cur = Number(step.targetRow[r.targetValueField] || 0);
+            var nextVal = r.effect === 'decrement_target' ? (cur - diff) : (cur + diff);
+            step.targetRow[r.targetValueField] = tgtField ? clampNumber(nextVal, tgtField) : nextVal;
+          } else {
+            if (step.oldTargetRow && step.oldDelta !== 0) {
+              var oldCur = Number(step.oldTargetRow[r.targetValueField] || 0);
+              var reverted = r.effect === 'decrement_target' ? (oldCur + step.oldDelta) : (oldCur - step.oldDelta);
+              step.oldTargetRow[r.targetValueField] = tgtField ? clampNumber(reverted, tgtField) : reverted;
+              if (Number(step.oldTargetRow[r.targetValueField]) > 0 && Object.prototype.hasOwnProperty.call(step.oldTargetRow, 'is_active')) {
+                step.oldTargetRow.is_active = true;
+              }
+            }
+            var curNew = Number(step.targetRow[r.targetValueField] || 0);
+            var applied = r.effect === 'decrement_target' ? (curNew - step.newDelta) : (curNew + step.newDelta);
+            step.targetRow[r.targetValueField] = tgtField ? clampNumber(applied, tgtField) : applied;
+          }
+          if (Number(step.targetRow[r.targetValueField]) <= 0 && Object.prototype.hasOwnProperty.call(step.targetRow, 'is_active')) {
+            step.targetRow.is_active = false;
+          }
+          mutatedTarget = r.targetEntity;
+        }
+        var rateField = (ENTITIES[r.targetEntity] || []).find(function (f) {
+          return (f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64') &&
+            (f.name === 'price' || f.name === 'unit_price' || f.name === 'rate' || f.name === 'cost');
+        });
+        var unitPrice = rateField ? Number(step.targetRow[rateField.name] || 0) : 0;
+        if (unitPrice > 0 && r.sourceDeltaField && step.newDelta > 0) {
+          ['total', 'amount', 'total_price', 'subtotal'].forEach(function (totKey) {
+            if (Object.prototype.hasOwnProperty.call(record, totKey) && (!record[totKey] || Number(record[totKey]) === 0)) {
+              record[totKey] = unitPrice * step.newDelta;
+            }
+          });
+        }
+      });
+
+      return mutatedTarget ? { updatedTarget: mutatedTarget } : null;
+    }
+
+    if (RELATIONS.length > 0 || !isNew) return null;
+    var srcLower = entityName.toLowerCase();
+    if (srcLower !== 'order' && srcLower !== 'orderitem' && srcLower !== 'invoice') return null;
     var prodEntity = ENTITY_NAMES.find(function (n) {
       var l = n.toLowerCase();
       return l === 'product' || l === 'item' || l === 'warehouseitem' || l === 'inventoryitem';
@@ -2957,12 +4605,32 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
     return { updatedProduct: targetProd.name || prodEntity };
   }
 
+  function applyOrderInventorySideEffects(entityName, record, isNew, prevRecord) {
+    return applyRelationSideEffects(entityName, record, isNew, prevRecord);
+  }
+
   function validateRecordObject(entityName, rawObj, existingRows) {
     var fields = ENTITIES[entityName] || [];
     var record = {};
     for (var i = 0; i < fields.length; i += 1) {
       var f = fields[i];
       var fname = f.label || f.name;
+      if (f.isVec) {
+        var vecRes = parseVecItems(rawObj[f.name], f);
+        if (vecRes.error) return vecRes;
+        var items = vecRes.items;
+        if ((f.required || f.nonEmpty) && !f.isOption && items.length === 0) {
+          return { error: (IS_RTL ? 'يرجى إدخال عنصر واحد على الأقل: ' : 'Enter at least one item: ') + fname };
+        }
+        if (f.minLen !== null && items.length > 0 && items.length < f.minLen) {
+          return { error: fname + (IS_RTL ? ' عدد العناصر أقل من ' : ' item count < ') + String(f.minLen) };
+        }
+        if (f.maxLen !== null && items.length > f.maxLen) {
+          return { error: fname + (IS_RTL ? ' عدد العناصر أكبر من ' : ' item count > ') + String(f.maxLen) };
+        }
+        record[f.name] = items;
+        continue;
+      }
       if (f.kind === 'bool') {
         record[f.name] = Boolean(rawObj[f.name]);
         continue;
@@ -2973,7 +4641,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
         record[f.name] = maxId + 1;
         continue;
       }
-      if (f.required && !f.isOption && !f.isVec && raw.length === 0) {
+      if (f.required && !f.isOption && raw.length === 0) {
         return { error: (IS_RTL ? 'يرجى إدخال ' : 'Enter ') + fname };
       }
       if (f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64') {
@@ -3021,7 +4689,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
     fields.forEach(function (f) {
       var input = form.elements.namedItem(f.name);
       if (!input) return;
-      rawObj[f.name] = f.kind === 'bool' ? Boolean(input.checked) : input.value;
+      rawObj[f.name] = (f.kind === 'bool' && !f.isVec) ? Boolean(input.checked) : input.value;
     });
     return validateRecordObject(entityName, rawObj, rows);
   }
@@ -3052,7 +4720,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
           showToast(built.error);
           return;
         }
-        var se = applyOrderInventorySideEffects(entityName, built.record, true);
+        var se = applyRelationSideEffects(entityName, built.record, true, null);
         if (se && se.error) {
           showOpResult(se.error);
           showToast(se.error);
@@ -3063,7 +4731,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
         state.lastUpdatedUid[entityName] = createdUid;
         safeWriteStorage();
         renderAll();
-        var addMsg = se ? (IS_RTL ? 'تم خصم المخزون' : 'Stock updated') : (IS_RTL ? 'تمت الإضافة' : 'Added');
+        var addMsg = se ? (IS_RTL ? 'تم الحفظ وتحديث الرصيد' : 'Saved & updated') : (IS_RTL ? 'تمت الإضافة' : 'Added');
         showOpResult(addMsg);
         showToast(addMsg);
         return;
@@ -3073,7 +4741,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
       var form = document.querySelector('.entity-form[data-entity="' + entityName + '"]');
       if (form) {
         form.classList.remove('is-collapsed');
-        var firstInput = form.querySelector('input');
+        var firstInput = form.querySelector('input, select');
         if (firstInput) firstInput.focus();
       }
       return;
@@ -3113,6 +4781,12 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
           showToast(updated.error);
           return;
         }
+        var updEffect = applyRelationSideEffects(entityName, updated.record, false, editTarget);
+        if (updEffect && updEffect.error) {
+          showOpResult(updEffect.error);
+          showToast(updEffect.error);
+          return;
+        }
         var targetIdx = rows.findIndex(function (r) { return r._uid === editTarget._uid; });
         if (targetIdx !== -1) {
           rows[targetIdx] = Object.assign({ _uid: editTarget._uid }, updated.record);
@@ -3143,8 +4817,15 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
       var invalidCount = 0;
       rows.forEach(function (r) {
         fields.forEach(function (f) {
-          if (f.nonEmpty && !String(r[f.name] || '').trim()) invalidCount += 1;
-          if (f.kind === 'u64' && Number(r[f.name] || 0) < 0) invalidCount += 1;
+          if (f.isVec) {
+            var arr = Array.isArray(r[f.name]) ? r[f.name] : [];
+            if ((f.nonEmpty || f.required) && !f.isOption && arr.length === 0) invalidCount += 1;
+            if (f.minLen !== null && arr.length > 0 && arr.length < f.minLen) invalidCount += 1;
+            if (f.maxLen !== null && arr.length > f.maxLen) invalidCount += 1;
+          } else {
+            if (f.nonEmpty && !String(r[f.name] || '').trim()) invalidCount += 1;
+            if (f.kind === 'u64' && Number(r[f.name] || 0) < 0) invalidCount += 1;
+          }
         });
       });
       var msg = invalidCount === 0
@@ -3157,15 +4838,46 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
 
     var activeRow = rows.find(function (r) { return r._uid === targetUid; }) || rows[0];
     if (activeRow && hasParamValues) {
-      fields.forEach(function (f) {
-        if ((f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64')) {
-          var firstParam = paramInputs[Object.keys(paramInputs)[0]];
-          var delta = Number(firstParam);
-          if (Number.isFinite(delta) && f.name.indexOf('id') === -1) {
-            activeRow[f.name] = clampNumber(Number(activeRow[f.name] || 0) + delta, f);
-          }
+      var candidateObj = Object.assign({}, activeRow);
+      var appliedNamed = false;
+      Object.keys(paramInputs).forEach(function (pKey) {
+        var matchedField = fields.find(function (f) { return f.name === pKey; });
+        if (matchedField) {
+          candidateObj[matchedField.name] = paramInputs[pKey];
+          appliedNamed = true;
         }
       });
+      if (!appliedNamed) {
+        var firstParam = paramInputs[Object.keys(paramInputs)[0]];
+        var delta = Number(firstParam);
+        if (Number.isFinite(delta)) {
+          var primaryNumField = fields.find(function (f) {
+            return (f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64') && !f.isVec &&
+              ['quantity', 'stock', 'count', 'amount', 'total', 'balance', 'price', 'value'].indexOf(f.name) !== -1;
+          }) || fields.find(function (f) {
+            return (f.kind === 'u64' || f.kind === 'i64' || f.kind === 'f64') && !f.isVec && f.name !== 'id';
+          });
+          if (primaryNumField) {
+            candidateObj[primaryNumField.name] = Number(activeRow[primaryNumField.name] || 0) + delta;
+          }
+        }
+      }
+      var validatedOp = validateRecordObject(entityName, candidateObj, rows);
+      if (validatedOp.error) {
+        showOpResult(validatedOp.error);
+        showToast(validatedOp.error);
+        return;
+      }
+      var opSideEff = applyRelationSideEffects(entityName, validatedOp.record, false, activeRow);
+      if (opSideEff && opSideEff.error) {
+        showOpResult(opSideEff.error);
+        showToast(opSideEff.error);
+        return;
+      }
+      var opRowIdx = rows.findIndex(function (r) { return r._uid === activeRow._uid; });
+      if (opRowIdx !== -1) {
+        rows[opRowIdx] = Object.assign({ _uid: activeRow._uid }, validatedOp.record);
+      }
       state.lastUpdatedUid[entityName] = activeRow._uid;
       safeWriteStorage();
       renderAll();
@@ -3388,6 +5100,14 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
         var rows = state.records[entityName] || [];
         var idx = rows.findIndex(function (r) { return r._uid === editUid; });
         if (idx !== -1) {
+          var editEffect = applyRelationSideEffects(entityName, res.record, false, rows[idx]);
+          if (editEffect && editEffect.error) {
+            if (fbEl) {
+              fbEl.className = 'form-feedback is-error';
+              fbEl.textContent = editEffect.error;
+            }
+            return;
+          }
           rows[idx] = Object.assign({ _uid: editUid }, res.record);
           state.lastUpdatedUid[entityName] = editUid;
         }
@@ -3402,7 +5122,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
         return;
       }
 
-      var sideEffect = applyOrderInventorySideEffects(entityName, res.record, true);
+      var sideEffect = applyRelationSideEffects(entityName, res.record, true, null);
       if (sideEffect && sideEffect.error) {
         if (fbEl) {
           fbEl.className = 'form-feedback is-error';
@@ -3417,15 +5137,16 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
       if (fbEl) {
         fbEl.className = 'form-feedback is-ok';
         fbEl.textContent = sideEffect
-          ? (IS_RTL ? 'تم خصم المخزون' : 'Stock updated')
+          ? (IS_RTL ? 'تم الحفظ وتحديث الرصيد' : 'Saved & updated')
           : (IS_RTL ? 'تمت الإضافة' : 'Added');
       }
       safeWriteStorage();
       renderAll();
       showToast(sideEffect
-        ? (IS_RTL ? 'تم خصم المخزون' : 'Stock updated')
+        ? (IS_RTL ? 'تم الحفظ وتحديث الرصيد' : 'Saved & updated')
         : (IS_RTL ? 'تمت الإضافة' : 'Added'));
       form.reset();
+      syncRelationSelects();
     });
   });
 

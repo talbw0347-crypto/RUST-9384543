@@ -5,10 +5,13 @@ import {
   Archetype,
   ArchitectureStyle,
   BlueprintSpec,
+  DeletePolicy,
   EntityKind,
   EntitySpec,
   FieldSpec,
   OperationSpec,
+  RelationEffectKind,
+  RelationSpec,
   StudioLang,
   UiDirection,
   UiLayoutPreset,
@@ -19,6 +22,7 @@ type SlotSection = 'project' | 'entities' | 'operations' | 'ui' | 'protection' |
 
 interface BlueprintEditorProps {
   spec: BlueprintSpec;
+  normalizedSpec?: BlueprintSpec;
   onChange: (next: BlueprintSpec) => void;
 }
 
@@ -34,10 +38,17 @@ const COMMON_TYPES = [
   'Vec<u64>',
 ];
 
-export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange }) => {
+export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
+  spec,
+  normalizedSpec,
+  onChange,
+}) => {
   const isAr = (spec.project.language ?? 'en') === 'ar';
+  const effectiveJsonSpec = normalizedSpec ?? spec;
   const [section, setSection] = useState<SlotSection>('project');
-  const [rawJsonText, setRawJsonText] = useState<string>(() => JSON.stringify(spec, null, 2));
+  const [rawJsonText, setRawJsonText] = useState<string>(() =>
+    JSON.stringify(effectiveJsonSpec, null, 2),
+  );
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [allowedInput, setAllowedInput] = useState<string>(
     spec.red_line_rules.allowed_dependencies.join(', '),
@@ -64,7 +75,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
 
   const switchSection = (next: SlotSection) => {
     if (next === 'json') {
-      setRawJsonText(JSON.stringify(spec, null, 2));
+      setRawJsonText(JSON.stringify(effectiveJsonSpec, null, 2));
       setJsonError(null);
     }
     setSection(next);
@@ -182,6 +193,44 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
     onChange({ ...spec, operations: spec.operations.filter((_, i) => i !== index) });
   };
 
+  const relations = spec.relations ?? [];
+
+  const addRelation = () => {
+    const structs = spec.entities.filter((e) => e.kind === 'struct');
+    const sourceEntity = structs[1]?.name ?? structs[0]?.name ?? 'SourceEntity';
+    const targetEntity = structs[0]?.name ?? 'TargetEntity';
+    const sourceField =
+      structs.find((e) => e.name === sourceEntity)?.fields[0]?.name ?? 'target_id';
+    const targetField =
+      structs.find((e) => e.name === targetEntity)?.fields[0]?.name ?? 'id';
+    const nextRel: RelationSpec = {
+      name: `rel_${relations.length + 1}`,
+      source_entity: sourceEntity,
+      source_field: sourceField,
+      target_entity: targetEntity,
+      target_field: targetField,
+      on_delete: 'restrict',
+      effect: 'reference_only',
+      source_delta_field: null,
+      target_value_field: null,
+    };
+    onChange({ ...spec, relations: [...relations, nextRel] });
+  };
+
+  const updateRelation = (index: number, next: RelationSpec) => {
+    onChange({
+      ...spec,
+      relations: relations.map((r, i) => (i === index ? next : r)),
+    });
+  };
+
+  const removeRelation = (index: number) => {
+    onChange({
+      ...spec,
+      relations: relations.filter((_, i) => i !== index),
+    });
+  };
+
   const handleApplyRawJson = () => {
     try {
       const parsed = JSON.parse(rawJsonText) as BlueprintSpec;
@@ -238,11 +287,13 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
   };
 
   const handleDownloadJson = () => {
-    const blob = new Blob([JSON.stringify(spec, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(effectiveJsonSpec, null, 2)], {
+      type: 'application/json',
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${spec.project.name || 'blueprint'}.json`;
+    a.download = `${effectiveJsonSpec.project.name || 'blueprint'}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -908,6 +959,223 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({ spec, onChange
               ))}
             </div>
           )}
+
+          <div className="space-y-4 border-t border-slate-200 pt-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  {isAr ? 'العلاقات بين الكيانات' : 'Entity Relationships'}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {isAr
+                    ? 'الروابط المرجعية، سياسات الحذف، والآثار الجانبية الرقمية'
+                    : 'Foreign keys, delete guards (restrict / nullify / cascade), and numeric side effects.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={addRelation}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {isAr ? 'إضافة علاقة' : 'Add Relation'}
+              </button>
+            </div>
+
+            {relations.length === 0 ? (
+              <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-xs text-slate-500">
+                {isAr ? 'لا توجد علاقات معرّفة.' : 'No explicit relationships defined.'}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {relations.map((rel, rIdx) => {
+                  const structNames = spec.entities
+                    .filter((e) => e.kind === 'struct')
+                    .map((e) => e.name);
+                  return (
+                    <div
+                      key={rIdx}
+                      className="rounded-xl border border-slate-200 bg-white p-4 space-y-3"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+                          <label className="block space-y-1">
+                            <span className="text-[11px] font-medium text-slate-600">
+                              {isAr ? 'اسم العلاقة' : 'Name (snake_case)'}
+                            </span>
+                            <input
+                              type="text"
+                              dir="ltr"
+                              value={rel.name}
+                              onChange={(e) =>
+                                updateRelation(rIdx, { ...rel, name: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
+                            />
+                          </label>
+                          <label className="block space-y-1">
+                            <span className="text-[11px] font-medium text-slate-600">
+                              {isAr ? 'الكيان المصدر' : 'Source Entity'}
+                            </span>
+                            <input
+                              type="text"
+                              dir="ltr"
+                              list={`rel-src-entities-${rIdx}`}
+                              value={rel.source_entity}
+                              onChange={(e) =>
+                                updateRelation(rIdx, { ...rel, source_entity: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
+                            />
+                            <datalist id={`rel-src-entities-${rIdx}`}>
+                              {structNames.map((n) => (
+                                <option key={n} value={n} />
+                              ))}
+                            </datalist>
+                          </label>
+                          <label className="block space-y-1">
+                            <span className="text-[11px] font-medium text-slate-600">
+                              {isAr ? 'حقل المصدر' : 'Source Field'}
+                            </span>
+                            <input
+                              type="text"
+                              dir="ltr"
+                              value={rel.source_field}
+                              onChange={(e) =>
+                                updateRelation(rIdx, { ...rel, source_field: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
+                            />
+                          </label>
+                          <label className="block space-y-1">
+                            <span className="text-[11px] font-medium text-slate-600">
+                              {isAr ? 'الكيان الهدف' : 'Target Entity'}
+                            </span>
+                            <input
+                              type="text"
+                              dir="ltr"
+                              list={`rel-tgt-entities-${rIdx}`}
+                              value={rel.target_entity}
+                              onChange={(e) =>
+                                updateRelation(rIdx, { ...rel, target_entity: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
+                            />
+                            <datalist id={`rel-tgt-entities-${rIdx}`}>
+                              {structNames.map((n) => (
+                                <option key={n} value={n} />
+                              ))}
+                            </datalist>
+                          </label>
+                          <label className="block space-y-1">
+                            <span className="text-[11px] font-medium text-slate-600">
+                              {isAr ? 'حقل الهدف' : 'Target Field'}
+                            </span>
+                            <input
+                              type="text"
+                              dir="ltr"
+                              value={rel.target_field}
+                              onChange={(e) =>
+                                updateRelation(rIdx, { ...rel, target_field: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
+                            />
+                          </label>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => removeRelation(rIdx)}
+                          className="mt-5 rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                          title={isAr ? 'حذف العلاقة' : 'Remove relation'}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-slate-600">
+                            {isAr ? 'سياسة الحذف' : 'Delete Policy'}
+                          </span>
+                          <select
+                            dir="ltr"
+                            value={rel.on_delete}
+                            onChange={(e) =>
+                              updateRelation(rIdx, {
+                                ...rel,
+                                on_delete: e.target.value as DeletePolicy,
+                              })
+                            }
+                            className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
+                          >
+                            <option value="restrict">restrict</option>
+                            <option value="nullify">nullify</option>
+                            <option value="cascade">cascade</option>
+                          </select>
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-slate-600">
+                            {isAr ? 'الأثر الجانبي' : 'Side Effect'}
+                          </span>
+                          <select
+                            dir="ltr"
+                            value={rel.effect}
+                            onChange={(e) =>
+                              updateRelation(rIdx, {
+                                ...rel,
+                                effect: e.target.value as RelationEffectKind,
+                              })
+                            }
+                            className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
+                          >
+                            <option value="reference_only">reference_only</option>
+                            <option value="decrement_target">decrement_target</option>
+                            <option value="increment_target">increment_target</option>
+                          </select>
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-slate-600">
+                            {isAr ? 'حقل الكمية بالمصدر' : 'Source Delta Field'}
+                          </span>
+                          <input
+                            type="text"
+                            dir="ltr"
+                            placeholder="quantity"
+                            value={rel.source_delta_field ?? ''}
+                            onChange={(e) =>
+                              updateRelation(rIdx, {
+                                ...rel,
+                                source_delta_field: e.target.value.trim() || null,
+                              })
+                            }
+                            className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
+                          />
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[11px] font-medium text-slate-600">
+                            {isAr ? 'حقل القيمة بالهدف' : 'Target Value Field'}
+                          </span>
+                          <input
+                            type="text"
+                            dir="ltr"
+                            placeholder="stock"
+                            value={rel.target_value_field ?? ''}
+                            onChange={(e) =>
+                              updateRelation(rIdx, {
+                                ...rel,
+                                target_value_field: e.target.value.trim() || null,
+                              })
+                            }
+                            className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

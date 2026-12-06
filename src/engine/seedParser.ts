@@ -8,7 +8,7 @@ import {
   parseFieldType,
   toRustType,
 } from './types';
-import { isValidPascalIdent, isValidSnakeIdent } from './validator';
+import { isValidPascalIdent, isValidSnakeIdent } from './rules';
 
 function stripRustComments(source: string): string {
   let out = '';
