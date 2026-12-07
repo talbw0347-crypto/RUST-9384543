@@ -13,8 +13,18 @@ export type SystemTemplate =
   | 'tasks_ops'
   | 'simulation';
 export type RecordNumberingMode = 'sequential' | 'padded_code' | 'prefixed_year';
+export type BehaviorProfile = 'balanced' | 'strict_audit' | 'resource_guard' | 'fast_ops';
 export type UiFontScale = 'small' | 'medium' | 'large';
 export type UiDensity = 'compact' | 'comfortable' | 'spacious';
+export type UiMotionStyle = 'calm' | 'snappy' | 'none';
+export type UiColorTheme =
+  | 'ocean_slate'
+  | 'emerald_forest'
+  | 'amber_graphite'
+  | 'royal_indigo'
+  | 'sand_light'
+  | 'crimson_noir'
+  | 'custom';
 
 export interface ProjectSpec {
   name: string;
@@ -27,6 +37,7 @@ export interface ProjectSpec {
   initial_seed_count?: number;
   numbering_mode?: RecordNumberingMode;
   default_unit?: string;
+  behavior_profile?: BehaviorProfile;
 }
 
 export interface RedLineRules {
@@ -102,7 +113,12 @@ export interface SeedSourcesSpec {
 
 export type UiThemeMode = 'light' | 'dark' | 'high_contrast';
 export type UiDirection = 'auto' | 'rtl' | 'ltr';
-export type UiLayoutPreset = 'form_table' | 'sidebar_dashboard' | 'split_workspace' | 'card_grid';
+export type UiLayoutPreset =
+  | 'form_table'
+  | 'sidebar_dashboard'
+  | 'split_workspace'
+  | 'card_grid'
+  | 'compact_topbar';
 
 export interface ColorPalette {
   primary: string;
@@ -130,7 +146,9 @@ export interface UiLayoutSpec {
   layout_preset: UiLayoutPreset | string;
   font_scale?: UiFontScale | string;
   density?: UiDensity | string;
+  motion_style?: UiMotionStyle | string;
   confirm_destructive?: boolean;
+  color_theme?: UiColorTheme | string;
   palette: ColorPalette;
   canvas_width: number;
   canvas_height: number;
@@ -404,6 +422,7 @@ export function createTemplateBlueprint(lang: StudioLang = 'en'): BlueprintSpec 
       initial_seed_count: 3,
       numbering_mode: 'sequential',
       default_unit: isAr ? 'قطعة' : 'pcs',
+      behavior_profile: 'balanced',
     },
     red_line_rules: {
       forbid_unsafe: true,
@@ -518,10 +537,12 @@ export function createTemplateBlueprint(lang: StudioLang = 'en'): BlueprintSpec 
       layout_preset: 'sidebar_dashboard',
       font_scale: 'medium',
       density: 'comfortable',
+      motion_style: 'calm',
       confirm_destructive: true,
+      color_theme: 'ocean_slate',
       palette: {
-        primary: '#1D4ED8',
-        secondary: '#0F766E',
+        primary: '#2563EB',
+        secondary: '#0D9488',
         background: '#0F172A',
         surface: '#1E293B',
         text: '#F8FAFC',
@@ -592,6 +613,7 @@ export function createSystemTemplateBlueprint(
   }
 
   if (template === 'inventory') {
+    spec.project.behavior_profile = 'resource_guard';
     return spec;
   }
 
@@ -599,6 +621,7 @@ export function createSystemTemplateBlueprint(
     spec.project.name = 'offline_store_pos';
     spec.project.numbering_mode = 'padded_code';
     spec.project.default_unit = isAr ? 'ر.س' : 'USD';
+    spec.project.behavior_profile = 'resource_guard';
     spec.entities = [
       {
         name: 'Product',
@@ -680,6 +703,15 @@ export function createSystemTemplateBlueprint(
     ];
     if (spec.ui_layout_spec) {
       spec.ui_layout_spec.title = isAr ? 'نظام المتجر ونقاط البيع' : 'Store & POS Manager';
+      spec.ui_layout_spec.color_theme = 'emerald_forest';
+      spec.ui_layout_spec.palette = {
+        primary: '#10B981',
+        secondary: '#06B6D4',
+        background: '#062019',
+        surface: '#0B2E24',
+        text: '#ECFDF5',
+        border: '#164E3F',
+      };
     }
     return spec;
   }
@@ -688,6 +720,7 @@ export function createSystemTemplateBlueprint(
     spec.project.name = 'offline_ledger_cli';
     spec.project.numbering_mode = 'prefixed_year';
     spec.project.default_unit = isAr ? 'ر.س' : 'USD';
+    spec.project.behavior_profile = 'strict_audit';
     spec.entities = [
       {
         name: 'LedgerEntry',
@@ -738,6 +771,15 @@ export function createSystemTemplateBlueprint(
     spec.relations = [];
     if (spec.ui_layout_spec) {
       spec.ui_layout_spec.title = isAr ? 'سجل الحسابات والقيود المالية' : 'Offline Finance Ledger';
+      spec.ui_layout_spec.color_theme = 'royal_indigo';
+      spec.ui_layout_spec.palette = {
+        primary: '#6366F1',
+        secondary: '#EC4899',
+        background: '#0F0D24',
+        surface: '#1B183B',
+        text: '#F5F3FF',
+        border: '#312E81',
+      };
     }
     return spec;
   }
@@ -745,6 +787,7 @@ export function createSystemTemplateBlueprint(
   if (template === 'hr_directory') {
     spec.project.name = 'offline_hr_directory';
     spec.project.default_unit = isAr ? 'ر.س' : 'USD';
+    spec.project.behavior_profile = 'strict_audit';
     spec.entities = [
       {
         name: 'Employee',
@@ -826,6 +869,15 @@ export function createSystemTemplateBlueprint(
     ];
     if (spec.ui_layout_spec) {
       spec.ui_layout_spec.title = isAr ? 'نظام الموارد البشرية والموظفين' : 'HR & Employee Directory';
+      spec.ui_layout_spec.color_theme = 'amber_graphite';
+      spec.ui_layout_spec.palette = {
+        primary: '#F59E0B',
+        secondary: '#38BDF8',
+        background: '#18181B',
+        surface: '#27272A',
+        text: '#FAFAFA',
+        border: '#3F3F46',
+      };
     }
     return spec;
   }
@@ -833,6 +885,7 @@ export function createSystemTemplateBlueprint(
   if (template === 'tasks_ops') {
     spec.project.name = 'offline_tasks_board';
     spec.project.default_unit = isAr ? 'ساعة' : 'hrs';
+    spec.project.behavior_profile = 'fast_ops';
     spec.entities = [
       {
         name: 'Task',
@@ -890,6 +943,15 @@ export function createSystemTemplateBlueprint(
     if (spec.ui_layout_spec) {
       spec.ui_layout_spec.title = isAr ? 'لوحة المهام والمتابعة' : 'Tasks & Operations Board';
       spec.ui_layout_spec.layout_preset = 'card_grid';
+      spec.ui_layout_spec.color_theme = 'emerald_forest';
+      spec.ui_layout_spec.palette = {
+        primary: '#10B981',
+        secondary: '#06B6D4',
+        background: '#062019',
+        surface: '#0B2E24',
+        text: '#ECFDF5',
+        border: '#164E3F',
+      };
     }
     return spec;
   }
@@ -897,6 +959,7 @@ export function createSystemTemplateBlueprint(
   spec.project.name = 'offline_simulation_core';
   spec.project.archetype = 'simulation_core';
   spec.project.default_unit = isAr ? 'وحدة' : 'unit';
+  spec.project.behavior_profile = 'balanced';
   spec.entities = [
     {
       name: 'Particle',
@@ -940,6 +1003,15 @@ export function createSystemTemplateBlueprint(
   spec.relations = [];
   if (spec.ui_layout_spec) {
     spec.ui_layout_spec.title = isAr ? 'مختبر المحاكاة الحتمية' : 'Deterministic Simulation Lab';
+    spec.ui_layout_spec.color_theme = 'crimson_noir';
+    spec.ui_layout_spec.palette = {
+      primary: '#E11D48',
+      secondary: '#F97316',
+      background: '#140D12',
+      surface: '#24161F',
+      text: '#FFF1F2',
+      border: '#4C1D35',
+    };
   }
   return spec;
 }

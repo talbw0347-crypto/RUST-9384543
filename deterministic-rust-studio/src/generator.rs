@@ -366,9 +366,15 @@ fn render_error_rs(spec: &BlueprintSpec) -> String {
 
 fn render_config_rs(spec: &BlueprintSpec) -> String {
     let rules = &spec.red_line_rules;
+    let behavior = spec.project.behavior_profile.to_string();
+    let numbering = spec.project.numbering_mode.to_string();
+    let unit = spec.project.default_unit.replace('\\', "\\\\").replace('"', "\\\"");
     let mut out = String::new();
     let _ = writeln!(out, "use crate::error::AppError;\n");
     let _ = writeln!(out, "// [GENERATED-START: runtime_config]");
+    let _ = writeln!(out, "pub const BEHAVIOR_PROFILE: &str = \"{behavior}\";");
+    let _ = writeln!(out, "pub const NUMBERING_MODE: &str = \"{numbering}\";");
+    let _ = writeln!(out, "pub const DEFAULT_UNIT: &str = \"{unit}\";\n");
     let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]");
     let _ = writeln!(out, "pub struct RuntimeConfig {{");
     let _ = writeln!(out, "    pub max_input_bytes: u64,");
@@ -389,6 +395,12 @@ fn render_config_rs(spec: &BlueprintSpec) -> String {
     let _ = writeln!(out, "}}\n");
 
     let _ = writeln!(out, "impl RuntimeConfig {{");
+    let _ = writeln!(out, "    pub fn behavior_profile(&self) -> &'static str {{");
+    let _ = writeln!(out, "        BEHAVIOR_PROFILE");
+    let _ = writeln!(out, "    }}\n");
+    let _ = writeln!(out, "    pub fn numbering_mode(&self) -> &'static str {{");
+    let _ = writeln!(out, "        NUMBERING_MODE");
+    let _ = writeln!(out, "    }}\n");
     let _ = writeln!(out, "    pub fn validate(&self) -> Result<(), AppError> {{");
     let _ = writeln!(out, "        if self.max_input_bytes == 0 {{");
     let _ = writeln!(
@@ -2002,15 +2014,19 @@ pub fn render_project_ui_css(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang
 
     let _ = writeln!(
         out,
-        "[data-theme=\"light\"] {{\n  --color-background: #F8FAFC;\n  --color-surface: #FFFFFF;\n  --color-text: #0F172A;\n  --color-border: #E2E8F0;\n  --color-muted: #64748B;\n}}\n"
+        "[data-theme-switched=\"true\"][data-theme=\"light\"] {{\n  --color-background: #F8FAFC;\n  --color-surface: #FFFFFF;\n  --color-text: #0F172A;\n  --color-border: #CBD5E1;\n  --color-muted: #64748B;\n}}\n"
     );
     let _ = writeln!(
         out,
-        "[data-theme=\"dark\"] {{\n  --color-background: #0F172A;\n  --color-surface: #1E293B;\n  --color-text: #F8FAFC;\n  --color-border: #334155;\n  --color-muted: #94A3B8;\n}}\n"
+        "[data-theme-switched=\"true\"][data-theme=\"dark\"] {{\n  --color-background: #0F172A;\n  --color-surface: #1E293B;\n  --color-text: #F8FAFC;\n  --color-border: #334155;\n  --color-muted: #94A3B8;\n}}\n"
     );
     let _ = writeln!(
         out,
         "[data-theme=\"high_contrast\"] {{\n  --radius: 4px;\n  --color-danger: #FF5555;\n  --color-ok: #4ADE80;\n  --color-warn: #FACC15;\n}}\n"
+    );
+    let _ = writeln!(
+        out,
+        "html[data-font-scale=\"small\"] {{ font-size: 14px; }}\nhtml[data-font-scale=\"large\"] {{ font-size: 17px; }}\nhtml[data-density=\"compact\"] .app-shell {{ gap: 10px; padding: 12px; }}\nhtml[data-density=\"compact\"] .app-card {{ padding: 14px; }}\nhtml[data-density=\"spacious\"] .app-shell {{ gap: 22px; padding: 28px; }}\nhtml[data-density=\"spacious\"] .app-card {{ padding: 26px; }}\nhtml[data-motion=\"calm\"] .app-card, html[data-motion=\"calm\"] .entity-form {{ transition-duration: 280ms; animation-duration: 320ms; }}\nhtml[data-motion=\"snappy\"] *, html[data-motion=\"snappy\"] *::before, html[data-motion=\"snappy\"] *::after {{ transition-duration: 110ms !important; animation-duration: 140ms !important; }}\nhtml[data-motion=\"none\"] *, html[data-motion=\"none\"] *::before, html[data-motion=\"none\"] *::after {{ animation: none !important; transition: none !important; }}\n"
     );
     let _ = writeln!(
         out,
@@ -2067,7 +2083,7 @@ pub fn render_project_ui_css(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang
     );
     let _ = writeln!(
         out,
-        ".preset-sidebar_dashboard {{ grid-template-columns: 220px 1fr; }}\n.preset-split_workspace {{ grid-template-columns: 1fr; }}\n.preset-form_table {{ grid-template-columns: 1fr; }}\n.preset-card_grid {{ grid-template-columns: 1fr; }}\n"
+        ".preset-sidebar_dashboard {{ grid-template-columns: 220px 1fr; }}\n.preset-split_workspace {{ grid-template-columns: 1fr; }}\n.preset-form_table {{ grid-template-columns: 1fr; }}\n.preset-card_grid {{ grid-template-columns: 1fr; }}\n.preset-compact_topbar {{ grid-template-columns: 1fr; gap: 12px; }}\n.preset-compact_topbar .app-tabs {{ padding: 6px 8px; gap: 4px; }}\n"
     );
     let _ = writeln!(
         out,
@@ -2208,6 +2224,11 @@ pub fn render_project_ui_html(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lan
     let escaped_title = escape_html(&ui.title);
     let esc_theme = escape_html(&ui.theme_mode);
     let esc_preset = escape_html(&ui.layout_preset);
+    let esc_color_theme = escape_html(&ui.color_theme);
+    let esc_font_scale = escape_html(&ui.font_scale);
+    let esc_density = escape_html(&ui.density);
+    let esc_motion = escape_html(&ui.motion_style);
+    let esc_behavior = escape_html(&spec.project.behavior_profile.to_string());
     let esc_proj = escape_html(&spec.project.name);
 
     let all_entities: Vec<&EntitySpec> = spec.entities.iter().collect();
@@ -2216,7 +2237,7 @@ pub fn render_project_ui_html(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lan
     let _ = writeln!(out, "<!DOCTYPE html>");
     let _ = writeln!(
         out,
-        "<html lang=\"{html_lang}\" dir=\"{dir}\" data-theme=\"{esc_theme}\" data-preset=\"{esc_preset}\">"
+        "<html lang=\"{html_lang}\" dir=\"{dir}\" data-theme=\"{esc_theme}\" data-preset=\"{esc_preset}\" data-color-theme=\"{esc_color_theme}\" data-font-scale=\"{esc_font_scale}\" data-density=\"{esc_density}\" data-motion=\"{esc_motion}\" data-behavior-profile=\"{esc_behavior}\">"
     );
     let _ = writeln!(out, "<head>");
     let _ = writeln!(out, "  <meta charset=\"utf-8\" />");
@@ -3654,8 +3675,8 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
 
   function formatNumber(n) {
     if (!Number.isFinite(n)) return '0';
-    if (Number.isInteger(n)) return n.toLocaleString(IS_RTL ? 'ar-EG' : 'en-US');
-    return n.toLocaleString(IS_RTL ? 'ar-EG' : 'en-US', { maximumFractionDigits: 2 });
+    if (Number.isInteger(n)) return n.toLocaleString('en-US');
+    return n.toLocaleString('en-US', { maximumFractionDigits: 2 });
   }
 
   function formatCellValue(field, value) {
@@ -4906,6 +4927,7 @@ pub fn render_project_ui_js(spec: &BlueprintSpec, ui: &UiLayoutSpec, lang: Lang)
       var current = document.documentElement.getAttribute('data-theme') || 'dark';
       var next = current === 'light' ? 'dark' : 'light';
       document.documentElement.setAttribute('data-theme', next);
+      document.documentElement.setAttribute('data-theme-switched', 'true');
       syncThemeButton();
     });
   }

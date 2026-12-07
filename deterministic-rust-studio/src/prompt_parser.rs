@@ -2,15 +2,16 @@ use crate::error::StudioError;
 use crate::i18n::{contains_arabic, Lang};
 use crate::normalizer::normalize_and_repair_blueprint;
 use crate::rules::{
-    normalize_arabic_surface, pascal_to_snake, sanitize_pascal_ident,
+    get_color_theme_preset, normalize_arabic_surface, pascal_to_snake, pick_color_theme_for_seed,
+    pick_layout_preset_for_seed, sanitize_pascal_ident,
     sanitize_snake_ident as rules_sanitize_snake_ident, semantic_key, transliterate_to_snake,
     transliterate_to_snake_with_prefix,
 };
 use crate::schema::{
-    Archetype, ArchitectureStyle, BlueprintSpec, ColorPalette, EntityKind, EntitySpec,
-    FieldConstraints, FieldSpec, FieldType, FileProtectionSpec, LayoutRegion, OperationSpec,
-    ParamSpec, ProjectSpec, RecordNumberingMode, RedLineRules, SeedSourcesSpec, SystemTemplate,
-    UiLayoutSpec,
+    Archetype, ArchitectureStyle, BehaviorProfile, BlueprintSpec, ColorPalette, EntityKind,
+    EntitySpec, FieldConstraints, FieldSpec, FieldType, FileProtectionSpec, LayoutRegion,
+    OperationSpec, ParamSpec, ProjectSpec, RecordNumberingMode, RedLineRules, SeedSourcesSpec,
+    SystemTemplate, UiLayoutSpec,
 };
 use crate::validator::validate_blueprint;
 
@@ -526,17 +527,19 @@ pub fn parse_prompt_to_blueprint(prompt: &str) -> Result<BlueprintSpec, StudioEr
     apply_deterministic_fallbacks(&mut entities, &mut operations, is_arabic);
 
     let project_name = derive_project_name(&preamble_keys, &entities);
+    let detected_template = detect_system_template(&project_name, archetype, &entities);
+    let detected_unit = detect_default_unit(&tokens, language, detected_template);
+    let detected_numbering = detect_numbering_mode(&tokens);
+    let detected_behavior = detect_behavior_profile(&tokens, detected_template);
+
     let ui_layout_spec = Some(build_configured_ui(
         &project_name,
         language,
         wants_ui,
         &tokens,
         &entities,
+        detected_template,
     ));
-
-    let detected_template = detect_system_template(&project_name, archetype, &entities);
-    let detected_unit = detect_default_unit(&tokens, language, detected_template);
-    let detected_numbering = detect_numbering_mode(&tokens);
 
     let mut spec = BlueprintSpec {
         project: ProjectSpec {
@@ -550,6 +553,7 @@ pub fn parse_prompt_to_blueprint(prompt: &str) -> Result<BlueprintSpec, StudioEr
             initial_seed_count: 3,
             numbering_mode: detected_numbering,
             default_unit: detected_unit,
+            behavior_profile: detected_behavior,
         },
         red_line_rules: RedLineRules::default(),
         entities,
@@ -1790,38 +1794,51 @@ fn build_configured_ui(
     enabled: bool,
     tokens: &[Token],
     entities: &[EntitySpec],
+    template: SystemTemplate,
 ) -> UiLayoutSpec {
     let title = format_friendly_ui_title(project_name, lang, entities);
 
-    let theme_mode = detect_ui_theme(tokens);
-    let layout_preset = detect_ui_preset(tokens);
+    let explicit_theme_mode = detect_explicit_ui_theme_mode(tokens);
+    let color_theme = detect_ui_color_theme(tokens, project_name, template, explicit_theme_mode.as_deref());
+    let layout_preset = detect_ui_preset(tokens, project_name, &template.to_string());
     let direction = detect_ui_direction(tokens, lang, entities);
 
-    let palette = match theme_mode.as_str() {
-        "light" => ColorPalette {
-            primary: "#1D4ED8".to_string(),
-            secondary: "#0F766E".to_string(),
-            background: "#F8FAFC".to_string(),
-            surface: "#FFFFFF".to_string(),
-            text: "#0F172A".to_string(),
-            border: "#CBD5E1".to_string(),
-        },
-        "high_contrast" => ColorPalette {
-            primary: "#FACC15".to_string(),
-            secondary: "#38BDF8".to_string(),
-            background: "#000000".to_string(),
-            surface: "#111827".to_string(),
-            text: "#FFFFFF".to_string(),
-            border: "#FFFFFF".to_string(),
-        },
-        _ => ColorPalette {
-            primary: "#1D4ED8".to_string(),
-            secondary: "#0F766E".to_string(),
-            background: "#0F172A".to_string(),
-            surface: "#1E293B".to_string(),
-            text: "#F8FAFC".to_string(),
-            border: "#334155".to_string(),
-        },
+    let (theme_mode, palette) = if explicit_theme_mode.as_deref() == Some("high_contrast") {
+        (
+            "high_contrast".to_string(),
+            ColorPalette {
+                primary: "#FACC15".to_string(),
+                secondary: "#38BDF8".to_string(),
+                background: "#000000".to_string(),
+                surface: "#111827".to_string(),
+                text: "#FFFFFF".to_string(),
+                border: "#FFFFFF".to_string(),
+            },
+        )
+    } else if let Some(preset) = get_color_theme_preset(&color_theme) {
+        (
+            explicit_theme_mode.unwrap_or_else(|| preset.theme_mode.to_string()),
+            ColorPalette {
+                primary: preset.primary.to_string(),
+                secondary: preset.secondary.to_string(),
+                background: preset.background.to_string(),
+                surface: preset.surface.to_string(),
+                text: preset.text.to_string(),
+                border: preset.border.to_string(),
+            },
+        )
+    } else {
+        (
+            explicit_theme_mode.unwrap_or_else(|| "dark".to_string()),
+            ColorPalette {
+                primary: "#2563EB".to_string(),
+                secondary: "#0D9488".to_string(),
+                background: "#0F172A".to_string(),
+                surface: "#1E293B".to_string(),
+                text: "#F8FAFC".to_string(),
+                border: "#334155".to_string(),
+            },
+        )
     };
 
     let regions = match layout_preset.as_str() {
@@ -1963,7 +1980,9 @@ fn build_configured_ui(
         layout_preset,
         font_scale: detect_ui_font_scale(tokens),
         density: detect_ui_density(tokens),
+        motion_style: detect_ui_motion_style(tokens),
         confirm_destructive: true,
+        color_theme,
         palette,
         canvas_width: 1280,
         canvas_height: 800,
@@ -2007,6 +2026,31 @@ fn detect_ui_density(tokens: &[Token]) -> String {
         }
     }
     "comfortable".to_string()
+}
+
+fn detect_ui_motion_style(tokens: &[Token]) -> String {
+    let words: Vec<&str> = tokens
+        .iter()
+        .filter_map(|tok| match tok {
+            Token::Word { key, .. } => Some(strip_al_key(key)),
+            _ => None,
+        })
+        .collect();
+    for (i, &stem) in words.iter().enumerate() {
+        let next = words.get(i + 1).copied().unwrap_or("");
+        if matches!(stem, "بدون" | "بلا" | "لا")
+            && matches!(next, "حركه" | "حركات" | "انيميشن" | "motion")
+        {
+            return "none".to_string();
+        }
+        if matches!(stem, "ساكن" | "ساكنه" | "معطله" | "معطل" | "static" | "reduced") {
+            return "none".to_string();
+        }
+        if matches!(stem, "سريعه" | "سريع" | "خفيفه" | "خفيف" | "snappy" | "fast") {
+            return "snappy".to_string();
+        }
+    }
+    "calm".to_string()
 }
 
 fn detect_system_template(
@@ -2085,28 +2129,95 @@ fn detect_default_unit(tokens: &[Token], lang: Lang, template: SystemTemplate) -
     }
 }
 
-fn detect_ui_theme(tokens: &[Token]) -> String {
+fn detect_behavior_profile(tokens: &[Token], template: SystemTemplate) -> BehaviorProfile {
+    for tok in tokens {
+        if let Token::Word { key, .. } = tok {
+            let stem = strip_al_key(key);
+            if matches!(stem, "صارم" | "تدقيق" | "strict" | "audit" | "strict_audit") {
+                return BehaviorProfile::StrictAudit;
+            }
+            if matches!(stem, "حمايه" | "مخزون_محمي" | "guard" | "resource_guard") {
+                return BehaviorProfile::ResourceGuard;
+            }
+            if matches!(stem, "سريع" | "مباشر" | "fast" | "fast_ops") {
+                return BehaviorProfile::FastOps;
+            }
+            if matches!(stem, "متوازن" | "balanced") {
+                return BehaviorProfile::Balanced;
+            }
+        }
+    }
+    match template {
+        SystemTemplate::Inventory | SystemTemplate::StorePos => BehaviorProfile::ResourceGuard,
+        SystemTemplate::FinanceLedger | SystemTemplate::HrDirectory => BehaviorProfile::StrictAudit,
+        SystemTemplate::TasksOps => BehaviorProfile::FastOps,
+        SystemTemplate::Simulation | SystemTemplate::Custom => BehaviorProfile::Balanced,
+    }
+}
+
+fn detect_explicit_ui_theme_mode(tokens: &[Token]) -> Option<String> {
     for tok in tokens {
         if let Token::Word { key, .. } = tok {
             let stem = strip_al_key(key);
             if matches!(stem, "تباين" | "high_contrast" | "contrast") {
-                return "high_contrast".to_string();
+                return Some("high_contrast".to_string());
             }
             if matches!(stem, "فاتح" | "فاتحه" | "نهاري" | "ابيض" | "light") {
-                return "light".to_string();
+                return Some("light".to_string());
             }
             if matches!(stem, "داكن" | "داكنه" | "ليلي" | "ليليه" | "اسود" | "dark") {
-                return "dark".to_string();
+                return Some("dark".to_string());
             }
         }
     }
-    "dark".to_string()
+    None
 }
 
-fn detect_ui_preset(tokens: &[Token]) -> String {
+fn detect_ui_color_theme(
+    tokens: &[Token],
+    project_name: &str,
+    template: SystemTemplate,
+    explicit_theme_mode: Option<&str>,
+) -> String {
+    if explicit_theme_mode == Some("high_contrast") {
+        return "custom".to_string();
+    }
     for tok in tokens {
         if let Token::Word { key, .. } = tok {
             let stem = strip_al_key(key);
+            if matches!(stem, "زمرد" | "زمردي" | "اخضر" | "emerald" | "emerald_forest") {
+                return "emerald_forest".to_string();
+            }
+            if matches!(stem, "كهرمان" | "كهرماني" | "ذهبي" | "amber" | "amber_graphite") {
+                return "amber_graphite".to_string();
+            }
+            if matches!(stem, "نيلي" | "بنفسجي" | "indigo" | "royal_indigo") {
+                return "royal_indigo".to_string();
+            }
+            if matches!(stem, "رملي" | "sand" | "sand_light") {
+                return "sand_light".to_string();
+            }
+            if matches!(stem, "قرمزي" | "احمر" | "crimson" | "crimson_noir") {
+                return "crimson_noir".to_string();
+            }
+            if matches!(stem, "محيط" | "ازرق" | "ocean" | "ocean_slate") {
+                return "ocean_slate".to_string();
+            }
+        }
+    }
+    if explicit_theme_mode == Some("light") {
+        return "sand_light".to_string();
+    }
+    pick_color_theme_for_seed(project_name, &template.to_string()).id.to_string()
+}
+
+fn detect_ui_preset(tokens: &[Token], project_name: &str, template_hint: &str) -> String {
+    for tok in tokens {
+        if let Token::Word { key, .. } = tok {
+            let stem = strip_al_key(key);
+            if matches!(stem, "شريط" | "علوي" | "topbar" | "compact_topbar") {
+                return "compact_topbar".to_string();
+            }
             if matches!(
                 stem,
                 "جدول"
@@ -2149,7 +2260,7 @@ fn detect_ui_preset(tokens: &[Token]) -> String {
             }
         }
     }
-    "split_workspace".to_string()
+    pick_layout_preset_for_seed(project_name, template_hint).to_string()
 }
 
 fn detect_ui_direction(tokens: &[Token], lang: Lang, entities: &[EntitySpec]) -> String {

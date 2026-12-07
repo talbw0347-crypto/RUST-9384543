@@ -201,10 +201,17 @@ function renderErrorRs(spec: BlueprintSpec): string {
 
 function renderConfigRs(spec: BlueprintSpec): string {
   const rules = spec.red_line_rules;
+  const behavior = spec.project.behavior_profile ?? 'balanced';
+  const numbering = spec.project.numbering_mode ?? 'sequential';
+  const unit = (spec.project.default_unit ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   return [
     'use crate::error::AppError;',
     '',
     '// [GENERATED-START: runtime_config]',
+    `pub const BEHAVIOR_PROFILE: &str = "${behavior}";`,
+    `pub const NUMBERING_MODE: &str = "${numbering}";`,
+    `pub const DEFAULT_UNIT: &str = "${unit}";`,
+    '',
     '#[derive(Debug, Clone, PartialEq, Eq)]',
     'pub struct RuntimeConfig {',
     '    pub max_input_bytes: u64,',
@@ -225,6 +232,14 @@ function renderConfigRs(spec: BlueprintSpec): string {
     '}',
     '',
     'impl RuntimeConfig {',
+    '    pub fn behavior_profile(&self) -> &\'static str {',
+    '        BEHAVIOR_PROFILE',
+    '    }',
+    '',
+    '    pub fn numbering_mode(&self) -> &\'static str {',
+    '        NUMBERING_MODE',
+    '    }',
+    '',
     '    pub fn validate(&self) -> Result<(), AppError> {',
     '        if self.max_input_bytes == 0 {',
     '            return Err(AppError::Config("max_input_bytes must be > 0".to_string()));',
@@ -1535,15 +1550,15 @@ export function renderProjectUiCss(
     '  --ease-ui: cubic-bezier(0.16, 1, 0.3, 1);',
     '}',
     '',
-    '[data-theme="light"] {',
+    '[data-theme-switched="true"][data-theme="light"] {',
     '  --color-background: #F8FAFC;',
     '  --color-surface: #FFFFFF;',
     '  --color-text: #0F172A;',
-    '  --color-border: #E2E8F0;',
+    '  --color-border: #CBD5E1;',
     '  --color-muted: #64748B;',
     '}',
     '',
-    '[data-theme="dark"] {',
+    '[data-theme-switched="true"][data-theme="dark"] {',
     '  --color-background: #0F172A;',
     '  --color-surface: #1E293B;',
     '  --color-text: #F8FAFC;',
@@ -1557,6 +1572,16 @@ export function renderProjectUiCss(
     '  --color-ok: #4ADE80;',
     '  --color-warn: #FACC15;',
     '}',
+    '',
+    'html[data-font-scale="small"] { font-size: 14px; }',
+    'html[data-font-scale="large"] { font-size: 17px; }',
+    'html[data-density="compact"] .app-shell { gap: 10px; padding: 12px; }',
+    'html[data-density="compact"] .app-card { padding: 14px; }',
+    'html[data-density="spacious"] .app-shell { gap: 22px; padding: 28px; }',
+    'html[data-density="spacious"] .app-card { padding: 26px; }',
+    'html[data-motion="calm"] .app-card, html[data-motion="calm"] .entity-form { transition-duration: 280ms; animation-duration: 320ms; }',
+    'html[data-motion="snappy"] *, html[data-motion="snappy"] *::before, html[data-motion="snappy"] *::after { transition-duration: 110ms !important; animation-duration: 140ms !important; }',
+    'html[data-motion="none"] *, html[data-motion="none"] *::before, html[data-motion="none"] *::after { animation: none !important; transition: none !important; }',
     '',
     '* { box-sizing: border-box; margin: 0; padding: 0; }',
     '',
@@ -1662,6 +1687,8 @@ export function renderProjectUiCss(
     '.preset-split_workspace { grid-template-columns: 1fr; }',
     '.preset-form_table { grid-template-columns: 1fr; }',
     '.preset-card_grid { grid-template-columns: 1fr; }',
+    '.preset-compact_topbar { grid-template-columns: 1fr; gap: 12px; }',
+    '.preset-compact_topbar .app-tabs { padding: 6px 8px; gap: 4px; }',
     '@media (max-width: 860px) { .preset-sidebar_dashboard { grid-template-columns: 1fr; } }',
     '',
     '.app-nav {',
@@ -2219,6 +2246,11 @@ export function renderProjectUiHtml(
   const escTitle = escapeHtml(ui.title);
   const escTheme = escapeHtml(ui.theme_mode || 'dark');
   const escPreset = escapeHtml(ui.layout_preset || 'sidebar_dashboard');
+  const escColorTheme = escapeHtml(ui.color_theme || 'ocean_slate');
+  const escFontScale = escapeHtml(ui.font_scale || 'medium');
+  const escDensity = escapeHtml(ui.density || 'comfortable');
+  const escMotion = escapeHtml(ui.motion_style || 'calm');
+  const escBehavior = escapeHtml(spec.project.behavior_profile ?? 'balanced');
   const escProj = escapeHtml(spec.project.name);
 
   const allEntities = spec.entities;
@@ -2234,7 +2266,7 @@ export function renderProjectUiHtml(
 
   const lines = [
     '<!DOCTYPE html>',
-    `<html lang="${htmlLang}" dir="${dir}" data-theme="${escTheme}" data-preset="${escPreset}">`,
+    `<html lang="${htmlLang}" dir="${dir}" data-theme="${escTheme}" data-preset="${escPreset}" data-color-theme="${escColorTheme}" data-font-scale="${escFontScale}" data-density="${escDensity}" data-motion="${escMotion}" data-behavior-profile="${escBehavior}">`,
     '<head>',
     '  <meta charset="utf-8" />',
     '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />',
@@ -3095,8 +3127,8 @@ export function renderProjectUiJs(
 
   function formatNumber(n) {
     if (!Number.isFinite(n)) return '0';
-    if (Number.isInteger(n)) return n.toLocaleString(IS_RTL ? 'ar-EG' : 'en-US');
-    return n.toLocaleString(IS_RTL ? 'ar-EG' : 'en-US', { maximumFractionDigits: 2 });
+    if (Number.isInteger(n)) return n.toLocaleString('en-US');
+    return n.toLocaleString('en-US', { maximumFractionDigits: 2 });
   }
 
   function formatCellValue(field, value) {
@@ -4347,6 +4379,7 @@ export function renderProjectUiJs(
       var current = document.documentElement.getAttribute('data-theme') || 'dark';
       var next = current === 'light' ? 'dark' : 'light';
       document.documentElement.setAttribute('data-theme', next);
+      document.documentElement.setAttribute('data-theme-switched', 'true');
       syncThemeButton();
     });
   }

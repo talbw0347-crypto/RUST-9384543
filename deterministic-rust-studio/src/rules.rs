@@ -314,3 +314,130 @@ pub fn pascal_to_snake(pascal: &str) -> String {
     }
     sanitize_snake_ident(&out, "item")
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorThemePreset {
+    pub id: &'static str,
+    pub label_en: &'static str,
+    pub label_ar: &'static str,
+    pub theme_mode: &'static str,
+    pub primary: &'static str,
+    pub secondary: &'static str,
+    pub background: &'static str,
+    pub surface: &'static str,
+    pub text: &'static str,
+    pub border: &'static str,
+}
+
+pub const COLOR_THEME_PRESETS: &[ColorThemePreset] = &[
+    ColorThemePreset {
+        id: "ocean_slate",
+        label_en: "Ocean Slate",
+        label_ar: "أزرق المحيط",
+        theme_mode: "dark",
+        primary: "#2563EB",
+        secondary: "#0D9488",
+        background: "#0F172A",
+        surface: "#1E293B",
+        text: "#F8FAFC",
+        border: "#334155",
+    },
+    ColorThemePreset {
+        id: "emerald_forest",
+        label_en: "Emerald Forest",
+        label_ar: "زمردي داكن",
+        theme_mode: "dark",
+        primary: "#10B981",
+        secondary: "#06B6D4",
+        background: "#062019",
+        surface: "#0B2E24",
+        text: "#ECFDF5",
+        border: "#164E3F",
+    },
+    ColorThemePreset {
+        id: "amber_graphite",
+        label_en: "Amber Graphite",
+        label_ar: "كهرماني جرافيت",
+        theme_mode: "dark",
+        primary: "#F59E0B",
+        secondary: "#38BDF8",
+        background: "#18181B",
+        surface: "#27272A",
+        text: "#FAFAFA",
+        border: "#3F3F46",
+    },
+    ColorThemePreset {
+        id: "royal_indigo",
+        label_en: "Royal Indigo",
+        label_ar: "نيلي ملكي",
+        theme_mode: "dark",
+        primary: "#6366F1",
+        secondary: "#EC4899",
+        background: "#0F0D24",
+        surface: "#1B183B",
+        text: "#F5F3FF",
+        border: "#312E81",
+    },
+    ColorThemePreset {
+        id: "sand_light",
+        label_en: "Warm Sand Light",
+        label_ar: "رملي فاتح",
+        theme_mode: "light",
+        primary: "#1D4ED8",
+        secondary: "#0F766E",
+        background: "#F8FAFC",
+        surface: "#FFFFFF",
+        text: "#0F172A",
+        border: "#CBD5E1",
+    },
+    ColorThemePreset {
+        id: "crimson_noir",
+        label_en: "Crimson Noir",
+        label_ar: "قرمزي ليلي",
+        theme_mode: "dark",
+        primary: "#E11D48",
+        secondary: "#F97316",
+        background: "#140D12",
+        surface: "#24161F",
+        text: "#FFF1F2",
+        border: "#4C1D35",
+    },
+];
+
+pub const LAYOUT_PRESET_IDS: &[&str] = &[
+    "sidebar_dashboard",
+    "form_table",
+    "split_workspace",
+    "card_grid",
+    "compact_topbar",
+];
+
+pub fn get_color_theme_preset(id: &str) -> Option<&'static ColorThemePreset> {
+    COLOR_THEME_PRESETS.iter().find(|preset| preset.id == id)
+}
+
+pub fn is_valid_color_theme(id: &str) -> bool {
+    id == "custom" || get_color_theme_preset(id).is_some()
+}
+
+pub fn deterministic_seed_hash(seed: &str) -> u32 {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in seed.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash
+}
+
+pub fn pick_color_theme_for_seed(seed: &str, template_hint: &str) -> &'static ColorThemePreset {
+    let key = format!("{template_hint}:{seed}");
+    let idx = (deterministic_seed_hash(&key) as usize) % COLOR_THEME_PRESETS.len();
+    &COLOR_THEME_PRESETS[idx]
+}
+
+pub fn pick_layout_preset_for_seed(seed: &str, archetype: &str) -> &'static str {
+    let key = format!("{archetype}:{seed}");
+    let idx = (deterministic_seed_hash(&key) as usize) % LAYOUT_PRESET_IDS.len();
+    LAYOUT_PRESET_IDS[idx]
+}
+

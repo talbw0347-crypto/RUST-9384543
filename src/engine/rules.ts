@@ -269,3 +269,137 @@ export function pascalToSnake(pascal: string): string {
   }
   return sanitizeSnakeIdent(out, 'item');
 }
+
+export interface ColorThemePreset {
+  id:
+    | 'ocean_slate'
+    | 'emerald_forest'
+    | 'amber_graphite'
+    | 'royal_indigo'
+    | 'sand_light'
+    | 'crimson_noir';
+  label_en: string;
+  label_ar: string;
+  theme_mode: 'dark' | 'light';
+  primary: string;
+  secondary: string;
+  background: string;
+  surface: string;
+  text: string;
+  border: string;
+}
+
+export const COLOR_THEME_PRESETS: readonly ColorThemePreset[] = [
+  {
+    id: 'ocean_slate',
+    label_en: 'Ocean Slate',
+    label_ar: 'أزرق المحيط',
+    theme_mode: 'dark',
+    primary: '#2563EB',
+    secondary: '#0D9488',
+    background: '#0F172A',
+    surface: '#1E293B',
+    text: '#F8FAFC',
+    border: '#334155',
+  },
+  {
+    id: 'emerald_forest',
+    label_en: 'Emerald Forest',
+    label_ar: 'زمردي داكن',
+    theme_mode: 'dark',
+    primary: '#10B981',
+    secondary: '#06B6D4',
+    background: '#062019',
+    surface: '#0B2E24',
+    text: '#ECFDF5',
+    border: '#164E3F',
+  },
+  {
+    id: 'amber_graphite',
+    label_en: 'Amber Graphite',
+    label_ar: 'كهرماني جرافيت',
+    theme_mode: 'dark',
+    primary: '#F59E0B',
+    secondary: '#38BDF8',
+    background: '#18181B',
+    surface: '#27272A',
+    text: '#FAFAFA',
+    border: '#3F3F46',
+  },
+  {
+    id: 'royal_indigo',
+    label_en: 'Royal Indigo',
+    label_ar: 'نيلي ملكي',
+    theme_mode: 'dark',
+    primary: '#6366F1',
+    secondary: '#EC4899',
+    background: '#0F0D24',
+    surface: '#1B183B',
+    text: '#F5F3FF',
+    border: '#312E81',
+  },
+  {
+    id: 'sand_light',
+    label_en: 'Warm Sand Light',
+    label_ar: 'رملي فاتح',
+    theme_mode: 'light',
+    primary: '#1D4ED8',
+    secondary: '#0F766E',
+    background: '#F8FAFC',
+    surface: '#FFFFFF',
+    text: '#0F172A',
+    border: '#CBD5E1',
+  },
+  {
+    id: 'crimson_noir',
+    label_en: 'Crimson Noir',
+    label_ar: 'قرمزي ليلي',
+    theme_mode: 'dark',
+    primary: '#E11D48',
+    secondary: '#F97316',
+    background: '#140D12',
+    surface: '#24161F',
+    text: '#FFF1F2',
+    border: '#4C1D35',
+  },
+] as const;
+
+export const LAYOUT_PRESET_IDS = [
+  'sidebar_dashboard',
+  'form_table',
+  'split_workspace',
+  'card_grid',
+  'compact_topbar',
+] as const;
+
+export function getColorThemePreset(id: string): ColorThemePreset | undefined {
+  return COLOR_THEME_PRESETS.find((preset) => preset.id === id);
+}
+
+export function isValidColorTheme(id: string): boolean {
+  return id === 'custom' || getColorThemePreset(id) !== undefined;
+}
+
+export function deterministicSeedHash(seed: string): number {
+  const bytes = new TextEncoder().encode(seed);
+  let hash = 2_166_136_261;
+  for (const byte of bytes) {
+    hash ^= byte;
+    hash = Math.imul(hash, 16_777_619) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+export function pickColorThemeForSeed(seed: string, templateHint = 'custom'): ColorThemePreset {
+  const idx = deterministicSeedHash(`${templateHint}:${seed}`) % COLOR_THEME_PRESETS.length;
+  return COLOR_THEME_PRESETS[idx];
+}
+
+export function pickLayoutPresetForSeed(
+  seed: string,
+  archetype = 'cli_tool',
+): (typeof LAYOUT_PRESET_IDS)[number] {
+  const idx = deterministicSeedHash(`${archetype}:${seed}`) % LAYOUT_PRESET_IDS.length;
+  return LAYOUT_PRESET_IDS[idx];
+}
+

@@ -1,5 +1,6 @@
 import {
   isRustKeyword,
+  isValidColorTheme,
   normalizeHexColor,
   pascalToSnake,
   sanitizePascalIdent,
@@ -210,6 +211,7 @@ export function normalizeAndRepairBlueprint(
   }
   spec.project.numbering_mode = spec.project.numbering_mode ?? 'sequential';
   spec.project.default_unit = clampTrimmed(spec.project.default_unit ?? '', 16);
+  spec.project.behavior_profile = spec.project.behavior_profile ?? 'balanced';
 
   // 2. Entities & fields normalization
   const maxInputBytes = Math.max(1, spec.red_line_rules.max_input_bytes || 1_048_576);
@@ -628,10 +630,23 @@ export function normalizeAndRepairBlueprint(
     if (!normPreset) {
       ui.layout_preset = 'sidebar_dashboard';
     } else if (
-      ['form_table', 'sidebar_dashboard', 'split_workspace', 'card_grid'].includes(normPreset) &&
+      [
+        'form_table',
+        'sidebar_dashboard',
+        'split_workspace',
+        'card_grid',
+        'compact_topbar',
+      ].includes(normPreset) &&
       normPreset !== ui.layout_preset
     ) {
       ui.layout_preset = normPreset;
+    }
+
+    const normColorTheme = (ui.color_theme ?? '').trim().toLowerCase().replace(/[-\s]+/g, '_');
+    if (!normColorTheme) {
+      ui.color_theme = 'ocean_slate';
+    } else if (isValidColorTheme(normColorTheme) && normColorTheme !== ui.color_theme) {
+      ui.color_theme = normColorTheme;
     }
 
     const normScale = (ui.font_scale ?? '').trim().toLowerCase();
@@ -655,9 +670,16 @@ export function normalizeAndRepairBlueprint(
       ui.confirm_destructive = true;
     }
 
+    const normMotion = (ui.motion_style ?? '').trim().toLowerCase();
+    if (!normMotion) {
+      ui.motion_style = 'calm';
+    } else if (['calm', 'snappy', 'none'].includes(normMotion) && normMotion !== ui.motion_style) {
+      ui.motion_style = normMotion;
+    }
+
     const paletteTokens: Array<[keyof typeof ui.palette, string]> = [
-      ['primary', '#1D4ED8'],
-      ['secondary', '#0F766E'],
+      ['primary', '#2563EB'],
+      ['secondary', '#0D9488'],
       ['background', '#0F172A'],
       ['surface', '#1E293B'],
       ['text', '#F8FAFC'],
@@ -764,6 +786,16 @@ export function normalizeAndRepairBlueprint(
             ? 'id'
             : pickTargetDisplayField(tgt);
         const eff = inferNumericEffect(src, tgt);
+        let inferredDelete: 'restrict' | 'cascade' = 'restrict';
+        if (spec.project.behavior_profile === 'fast_ops') {
+          const reverseCascade = relations.some(
+            (r) =>
+              r.on_delete === 'cascade' &&
+              r.source_entity === tgt.name &&
+              r.target_entity === src.name,
+          );
+          inferredDelete = reverseCascade ? 'restrict' : 'cascade';
+        }
         const baseR = sanitizeSnakeIdent(`${pascalToSnake(src.name)}_${tgtSnake}_ref`, 'rel');
         const relName = makeUniqueSnake(baseR, usedRels);
         relations.push({
@@ -772,7 +804,7 @@ export function normalizeAndRepairBlueprint(
           source_field: field.name,
           target_entity: tgt.name,
           target_field: targetField,
-          on_delete: 'restrict',
+          on_delete: inferredDelete,
           effect: eff.effect,
           source_delta_field: eff.source_delta_field,
           target_value_field: eff.target_value_field,

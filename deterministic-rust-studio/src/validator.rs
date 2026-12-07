@@ -3,9 +3,9 @@ use std::path::{Component, Path};
 
 use crate::error::{Severity, StudioError, ValidationIssue};
 use crate::i18n::{pick, Lang};
-use crate::rules::is_valid_hex_color;
 use crate::rules::{
-    normalize_crate_name, MAX_INPUT_BYTES_CAP, MAX_ITEMS_CAP, NETWORK_CRATES, SECRET_MARKERS,
+    is_valid_color_theme, is_valid_hex_color, normalize_crate_name, MAX_INPUT_BYTES_CAP,
+    MAX_ITEMS_CAP, NETWORK_CRATES, SECRET_MARKERS,
 };
 pub use crate::rules::{is_rust_keyword, is_valid_pascal_ident, is_valid_snake_ident};
 use crate::schema::{Archetype, BlueprintSpec, DeletePolicy, EntityKind, FieldType, RelationEffectKind};
@@ -722,19 +722,33 @@ fn validate_ui_layout(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<Validat
 
     if !matches!(
         ui.layout_preset.as_str(),
-        "form_table" | "sidebar_dashboard" | "split_workspace" | "card_grid"
+        "form_table" | "sidebar_dashboard" | "split_workspace" | "card_grid" | "compact_topbar"
     ) {
         let msg = match lang {
             Lang::En => format!(
-                "invalid layout_preset '{}' (supported: form_table, sidebar_dashboard, split_workspace, card_grid)",
+                "invalid layout_preset '{}' (supported: form_table, sidebar_dashboard, split_workspace, card_grid, compact_topbar)",
                 ui.layout_preset
             ),
             Lang::Ar => format!(
-                "تخطيط الواجهة layout_preset غير صالح '{}' (المدعوم: form_table, sidebar_dashboard, split_workspace, card_grid)",
+                "تخطيط الواجهة layout_preset غير صالح '{}' (المدعوم: form_table, sidebar_dashboard, split_workspace, card_grid, compact_topbar)",
                 ui.layout_preset
             ),
         };
         push_err(issues, "E043", "ui_layout_spec.layout_preset", msg);
+    }
+
+    if !is_valid_color_theme(ui.color_theme.as_str()) {
+        let msg = match lang {
+            Lang::En => format!(
+                "invalid color_theme '{}' (supported: ocean_slate, emerald_forest, amber_graphite, royal_indigo, sand_light, crimson_noir, custom)",
+                ui.color_theme
+            ),
+            Lang::Ar => format!(
+                "ثيم الألوان color_theme غير صالح '{}' (المدعوم: ocean_slate, emerald_forest, amber_graphite, royal_indigo, sand_light, crimson_noir, custom)",
+                ui.color_theme
+            ),
+        };
+        push_err(issues, "E052", "ui_layout_spec.color_theme", msg);
     }
 
     if !matches!(ui.font_scale.as_str(), "small" | "medium" | "large") {
@@ -763,6 +777,20 @@ fn validate_ui_layout(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<Validat
             ),
         };
         push_err(issues, "E051", "ui_layout_spec.density", msg);
+    }
+
+    if !matches!(ui.motion_style.as_str(), "calm" | "snappy" | "none") {
+        let msg = match lang {
+            Lang::En => format!(
+                "invalid motion_style '{}' (supported: calm, snappy, none)",
+                ui.motion_style
+            ),
+            Lang::Ar => format!(
+                "نوع الحركة motion_style غير صالح '{}' (المدعوم: calm, snappy, none)",
+                ui.motion_style
+            ),
+        };
+        push_err(issues, "E051", "ui_layout_spec.motion_style", msg);
     }
 
     let palette_tokens = [

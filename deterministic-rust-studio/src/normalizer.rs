@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::Lang;
 use crate::rules::{
-    is_rust_keyword, normalize_hex_color, pascal_to_snake, sanitize_pascal_ident,
-    sanitize_snake_ident,
+    is_rust_keyword, is_valid_color_theme, normalize_hex_color, pascal_to_snake,
+    sanitize_pascal_ident, sanitize_snake_ident,
 };
 use crate::schema::{
-    BlueprintSpec, DeletePolicy, EntityKind, EntitySpec, FieldConstraints, FieldSpec, FieldType,
-    RelationEffectKind, RelationSpec,
+    BehaviorProfile, BlueprintSpec, DeletePolicy, EntityKind, EntitySpec, FieldConstraints,
+    FieldSpec, FieldType, RelationEffectKind, RelationSpec,
 };
 
 const MAX_DESCRIPTION_CHARS: usize = 512;
@@ -690,10 +690,21 @@ fn normalize_ui(spec: &mut BlueprintSpec, lang: Lang, report: &mut RepairReport)
         ui.layout_preset = "sidebar_dashboard".to_string();
     } else if matches!(
         norm_preset.as_str(),
-        "form_table" | "sidebar_dashboard" | "split_workspace" | "card_grid"
+        "form_table" | "sidebar_dashboard" | "split_workspace" | "card_grid" | "compact_topbar"
     ) && norm_preset != ui.layout_preset
     {
         ui.layout_preset = norm_preset;
+    }
+
+    let norm_color_theme = ui
+        .color_theme
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_");
+    if norm_color_theme.is_empty() {
+        ui.color_theme = "ocean_slate".to_string();
+    } else if is_valid_color_theme(&norm_color_theme) && norm_color_theme != ui.color_theme {
+        ui.color_theme = norm_color_theme;
     }
 
     let norm_scale = ui.font_scale.trim().to_ascii_lowercase();
@@ -714,8 +725,17 @@ fn normalize_ui(spec: &mut BlueprintSpec, lang: Lang, report: &mut RepairReport)
         ui.density = norm_density;
     }
 
-    normalize_palette_color(&mut ui.palette.primary, "#1D4ED8", "primary", lang, report);
-    normalize_palette_color(&mut ui.palette.secondary, "#0F766E", "secondary", lang, report);
+    let norm_motion = ui.motion_style.trim().to_ascii_lowercase();
+    if norm_motion.is_empty() {
+        ui.motion_style = "calm".to_string();
+    } else if matches!(norm_motion.as_str(), "calm" | "snappy" | "none")
+        && norm_motion != ui.motion_style
+    {
+        ui.motion_style = norm_motion;
+    }
+
+    normalize_palette_color(&mut ui.palette.primary, "#2563EB", "primary", lang, report);
+    normalize_palette_color(&mut ui.palette.secondary, "#0D9488", "secondary", lang, report);
     normalize_palette_color(&mut ui.palette.background, "#0F172A", "background", lang, report);
     normalize_palette_color(&mut ui.palette.surface, "#1E293B", "surface", lang, report);
     normalize_palette_color(&mut ui.palette.text, "#F8FAFC", "text", lang, report);
@@ -869,6 +889,20 @@ fn normalize_and_infer_relations(
                 };
 
                 let (effect, src_delta, tgt_val) = infer_numeric_effect(src, tgt);
+                let inferred_delete = if spec.project.behavior_profile == BehaviorProfile::FastOps {
+                    let creates_reverse_cycle = spec.relations.iter().any(|r| {
+                        r.on_delete == DeletePolicy::Cascade
+                            && r.source_entity == tgt.name
+                            && r.target_entity == src.name
+                    });
+                    if creates_reverse_cycle {
+                        DeletePolicy::Restrict
+                    } else {
+                        DeletePolicy::Cascade
+                    }
+                } else {
+                    DeletePolicy::Restrict
+                };
                 let raw_rname = format!("{}_{}_ref", pascal_to_snake(&src.name), tgt_snake);
                 let base_rname = sanitize_snake_ident(&raw_rname, "rel");
                 let rel_name = make_unique_snake(&base_rname, &mut used_rel_names);
@@ -879,7 +913,7 @@ fn normalize_and_infer_relations(
                     source_field: field.name.clone(),
                     target_entity: tgt.name.clone(),
                     target_field,
-                    on_delete: DeletePolicy::Restrict,
+                    on_delete: inferred_delete,
                     effect,
                     source_delta_field: src_delta,
                     target_value_field: tgt_val,

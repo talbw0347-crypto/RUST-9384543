@@ -1067,3 +1067,116 @@ fn vec_fields_render_text_inputs_and_array_js_handlers() -> Result<(), Box<dyn E
 
     Ok(())
 }
+
+#[test]
+fn diversification_behavior_profile_and_color_theme_generate_cleanly() -> Result<(), Box<dyn Error>> {
+    use deterministic_rust_studio::rules::{pick_color_theme_for_seed, pick_layout_preset_for_seed};
+    use deterministic_rust_studio::schema::{BehaviorProfile, ColorPalette, SystemTemplate};
+
+    let temp = TempDirGuard::new("diversification_gen")?;
+    let mut spec = BlueprintSpec::template_for_lang(Lang::Ar);
+    spec.project.system_template = SystemTemplate::StorePos;
+    spec.project.behavior_profile = BehaviorProfile::StrictAudit;
+
+    let preset = pick_color_theme_for_seed("store_seed_42", "store_pos");
+    let layout = pick_layout_preset_for_seed("store_seed_42", "cli_tool");
+    assert!(!layout.is_empty());
+
+    let ui = spec
+        .ui_layout_spec
+        .as_mut()
+        .ok_or("missing ui_layout_spec in template")?;
+    ui.layout_preset = "compact_topbar".to_string();
+    ui.color_theme = preset.id.to_string();
+    ui.theme_mode = preset.theme_mode.to_string();
+    ui.font_scale = "large".to_string();
+    ui.density = "compact".to_string();
+    ui.motion_style = "snappy".to_string();
+    ui.palette = ColorPalette {
+        primary: preset.primary.to_string(),
+        secondary: preset.secondary.to_string(),
+        background: preset.background.to_string(),
+        surface: preset.surface.to_string(),
+        text: preset.text.to_string(),
+        border: preset.border.to_string(),
+    };
+
+    generate_project_with_lang(&spec, temp.path(), Lang::Ar)?;
+
+    let config_rs = fs::read_to_string(temp.path().join("src/config.rs"))?;
+    assert!(config_rs.contains("BEHAVIOR_PROFILE: &str = \"strict_audit\""));
+    assert!(config_rs.contains("pub fn behavior_profile(&self)"));
+
+    let html = fs::read_to_string(temp.path().join("ui/index.html"))?;
+    let css = fs::read_to_string(temp.path().join("ui/layout.css"))?;
+    let js = fs::read_to_string(temp.path().join("ui/app.js"))?;
+
+    assert!(html.contains("data-preset=\"compact_topbar\""));
+    assert!(html.contains("data-behavior-profile=\"strict_audit\""));
+    assert!(html.contains("data-font-scale=\"large\""));
+    assert!(html.contains("data-motion=\"snappy\""));
+    assert!(css.contains(".preset-compact_topbar"));
+    assert!(css.contains("html[data-motion=\"snappy\"]"));
+    assert!(css.contains("html[data-motion=\"none\"]"));
+    assert!(css.contains("[data-theme-switched=\"true\"][data-theme=\"light\"]"));
+    assert!(js.contains("toLocaleString('en-US'"));
+    assert!(!js.contains("ar-EG"));
+
+    let bad_theme_spec = {
+        let mut s = spec.clone();
+        if let Some(u) = s.ui_layout_spec.as_mut() {
+            u.color_theme = "invalid_rainbow_theme".to_string();
+        }
+        s
+    };
+    match validate_blueprint_with_lang(&bad_theme_spec, Lang::En) {
+        Err(StudioError::ValidationFailed(issues)) => {
+            assert!(issues.iter().any(|i| i.code == "E052"));
+        }
+        other => return Err(format!("expected E052 for invalid color_theme, got {other:?}").into()),
+    }
+
+    let bad_motion_spec = {
+        let mut s = spec.clone();
+        if let Some(u) = s.ui_layout_spec.as_mut() {
+            u.motion_style = "hyper_bounce".to_string();
+        }
+        s
+    };
+    match validate_blueprint_with_lang(&bad_motion_spec, Lang::En) {
+        Err(StudioError::ValidationFailed(issues)) => {
+            assert!(issues.iter().any(|i| i.code == "E051"));
+        }
+        other => return Err(format!("expected E051 for invalid motion_style, got {other:?}").into()),
+    }
+
+    Ok(())
+}
+
+#[test]
+fn regeneration_is_deterministic_and_preserves_user_blocks() -> Result<(), Box<dyn Error>> {
+    let temp_a = TempDirGuard::new("det_a")?;
+    let temp_b = TempDirGuard::new("det_b")?;
+    let spec = BlueprintSpec::template_for_lang(Lang::Ar);
+
+    generate_project(&spec, temp_a.path())?;
+    generate_project(&spec, temp_b.path())?;
+
+    let main_a = fs::read_to_string(temp_a.path().join("src/main.rs"))?;
+    let main_b = fs::read_to_string(temp_b.path().join("src/main.rs"))?;
+    assert_eq!(main_a, main_b);
+
+    assert!(main_a.contains("// [USER-CODE-START: main_run_logic]"));
+    let custom_main = main_a.replace(
+        "// [USER-CODE-END: main_run_logic]",
+        "const CUSTOM_KEEP_ME: u64 = 526;\n    // [USER-CODE-END: main_run_logic]",
+    );
+    fs::write(temp_a.path().join("src/main.rs"), custom_main)?;
+
+    generate_project(&spec, temp_a.path())?;
+    let main_after = fs::read_to_string(temp_a.path().join("src/main.rs"))?;
+    assert!(main_after.contains("CUSTOM_KEEP_ME: u64 = 526"));
+
+    Ok(())
+}
+

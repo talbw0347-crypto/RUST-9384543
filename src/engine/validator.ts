@@ -14,6 +14,7 @@ import {
   NETWORK_CRATES,
   SECRET_MARKERS,
   isRustKeyword,
+  isValidColorTheme,
   isValidHexColor,
   isValidPascalIdent,
   isValidSnakeIdent,
@@ -128,6 +129,20 @@ export function validateBlueprint(
         lang,
         `initial_seed_count (${spec.project.initial_seed_count}) must be between 0 and 50`,
         `عدد السجلات الأولية (${spec.project.initial_seed_count}) يجب أن يكون بين 0 و 50`,
+      ),
+    );
+  }
+
+  const behaviorProfile = spec.project.behavior_profile ?? 'balanced';
+  if (!['balanced', 'strict_audit', 'resource_guard', 'fast_ops'].includes(behaviorProfile)) {
+    pushErr(
+      issues,
+      'E053',
+      'project.behavior_profile',
+      tMsg(
+        lang,
+        `invalid behavior_profile '${behaviorProfile}' (supported: balanced, strict_audit, resource_guard, fast_ops)`,
+        `ملف السلوك behavior_profile غير صالح '${behaviorProfile}' (المدعوم: balanced, strict_audit, resource_guard, fast_ops)`,
       ),
     );
   }
@@ -864,7 +879,13 @@ export function validateBlueprint(
     }
     const layoutPreset = ui.layout_preset ?? 'sidebar_dashboard';
     if (
-      !['form_table', 'sidebar_dashboard', 'split_workspace', 'card_grid'].includes(layoutPreset)
+      ![
+        'form_table',
+        'sidebar_dashboard',
+        'split_workspace',
+        'card_grid',
+        'compact_topbar',
+      ].includes(layoutPreset)
     ) {
       pushErr(
         issues,
@@ -872,8 +893,60 @@ export function validateBlueprint(
         'ui_layout_spec.layout_preset',
         tMsg(
           lang,
-          `invalid layout_preset '${layoutPreset}' (supported: form_table, sidebar_dashboard, split_workspace, card_grid)`,
-          `تخطيط الواجهة layout_preset غير صالح '${layoutPreset}' (المدعوم: form_table, sidebar_dashboard, split_workspace, card_grid)`,
+          `invalid layout_preset '${layoutPreset}' (supported: form_table, sidebar_dashboard, split_workspace, card_grid, compact_topbar)`,
+          `تخطيط الواجهة layout_preset غير صالح '${layoutPreset}' (المدعوم: form_table, sidebar_dashboard, split_workspace, card_grid, compact_topbar)`,
+        ),
+      );
+    }
+    const colorTheme = ui.color_theme ?? 'ocean_slate';
+    if (!isValidColorTheme(colorTheme)) {
+      pushErr(
+        issues,
+        'E052',
+        'ui_layout_spec.color_theme',
+        tMsg(
+          lang,
+          `invalid color_theme '${colorTheme}' (supported: ocean_slate, emerald_forest, amber_graphite, royal_indigo, sand_light, crimson_noir, custom)`,
+          `ثيم الألوان color_theme غير صالح '${colorTheme}' (المدعوم: ocean_slate, emerald_forest, amber_graphite, royal_indigo, sand_light, crimson_noir, custom)`,
+        ),
+      );
+    }
+    const fontScale = ui.font_scale ?? 'medium';
+    if (!['small', 'medium', 'large'].includes(fontScale)) {
+      pushErr(
+        issues,
+        'E051',
+        'ui_layout_spec.font_scale',
+        tMsg(
+          lang,
+          `invalid font_scale '${fontScale}' (supported: small, medium, large)`,
+          `حجم الخط font_scale غير صالح '${fontScale}' (المدعوم: small, medium, large)`,
+        ),
+      );
+    }
+    const density = ui.density ?? 'comfortable';
+    if (!['compact', 'comfortable', 'spacious'].includes(density)) {
+      pushErr(
+        issues,
+        'E051',
+        'ui_layout_spec.density',
+        tMsg(
+          lang,
+          `invalid density '${density}' (supported: compact, comfortable, spacious)`,
+          `كثافة العرض density غير صالحة '${density}' (المدعوم: compact, comfortable, spacious)`,
+        ),
+      );
+    }
+    const motionStyle = ui.motion_style ?? 'calm';
+    if (!['calm', 'snappy', 'none'].includes(motionStyle)) {
+      pushErr(
+        issues,
+        'E051',
+        'ui_layout_spec.motion_style',
+        tMsg(
+          lang,
+          `invalid motion_style '${motionStyle}' (supported: calm, snappy, none)`,
+          `نوع الحركة motion_style غير صالح '${motionStyle}' (المدعوم: calm, snappy, none)`,
         ),
       );
     }

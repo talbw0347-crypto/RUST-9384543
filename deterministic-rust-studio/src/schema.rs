@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::StudioError;
 use crate::i18n::Lang;
+use crate::rules::get_color_theme_preset;
 
 const MAX_BLUEPRINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TYPE_NESTING_DEPTH: usize = 8;
@@ -48,6 +49,29 @@ pub struct ProjectSpec {
     pub numbering_mode: RecordNumberingMode,
     #[serde(default = "default_currency_unit")]
     pub default_unit: String,
+    #[serde(default)]
+    pub behavior_profile: BehaviorProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BehaviorProfile {
+    #[default]
+    Balanced,
+    StrictAudit,
+    ResourceGuard,
+    FastOps,
+}
+
+impl fmt::Display for BehaviorProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Balanced => f.write_str("balanced"),
+            Self::StrictAudit => f.write_str("strict_audit"),
+            Self::ResourceGuard => f.write_str("resource_guard"),
+            Self::FastOps => f.write_str("fast_ops"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -446,8 +470,12 @@ pub struct UiLayoutSpec {
     pub font_scale: String,
     #[serde(default = "default_density")]
     pub density: String,
+    #[serde(default = "default_motion_style")]
+    pub motion_style: String,
     #[serde(default = "default_true")]
     pub confirm_destructive: bool,
+    #[serde(default = "default_color_theme")]
+    pub color_theme: String,
     pub palette: ColorPalette,
     #[serde(default = "default_canvas_width")]
     pub canvas_width: u32,
@@ -527,6 +555,7 @@ impl BlueprintSpec {
                 } else {
                     "USD".to_string()
                 },
+                behavior_profile: BehaviorProfile::Balanced,
             },
             red_line_rules: RedLineRules::default(),
             entities: vec![
@@ -626,10 +655,12 @@ impl BlueprintSpec {
                 layout_preset: default_layout_preset(),
                 font_scale: default_font_scale(),
                 density: default_density(),
+                motion_style: default_motion_style(),
                 confirm_destructive: true,
+                color_theme: default_color_theme(),
                 palette: ColorPalette {
-                    primary: "#1D4ED8".to_string(),
-                    secondary: "#0F766E".to_string(),
+                    primary: "#2563EB".to_string(),
+                    secondary: "#0D9488".to_string(),
                     background: "#0F172A".to_string(),
                     surface: "#1E293B".to_string(),
                     text: "#F8FAFC".to_string(),
@@ -694,6 +725,7 @@ impl BlueprintSpec {
             }
             SystemTemplate::Inventory => {
                 spec.project.name = "offline_inventory_core".to_string();
+                spec.project.behavior_profile = BehaviorProfile::ResourceGuard;
                 spec.project.default_unit = if is_ar {
                     "قطعة".to_string()
                 } else {
@@ -796,6 +828,7 @@ impl BlueprintSpec {
             }
             SystemTemplate::StorePos => {
                 spec.project.name = "offline_store_pos".to_string();
+                spec.project.behavior_profile = BehaviorProfile::ResourceGuard;
                 spec.project.numbering_mode = RecordNumberingMode::PaddedCode;
                 spec.project.default_unit = if is_ar {
                     "ر.س".to_string()
@@ -1201,6 +1234,32 @@ impl BlueprintSpec {
                 }
             }
         }
+
+        let (default_profile, theme_id) = match system {
+            SystemTemplate::Inventory => (BehaviorProfile::ResourceGuard, "ocean_slate"),
+            SystemTemplate::StorePos => (BehaviorProfile::ResourceGuard, "emerald_forest"),
+            SystemTemplate::FinanceLedger => (BehaviorProfile::StrictAudit, "royal_indigo"),
+            SystemTemplate::HrDirectory => (BehaviorProfile::StrictAudit, "amber_graphite"),
+            SystemTemplate::TasksOps => (BehaviorProfile::FastOps, "emerald_forest"),
+            SystemTemplate::Simulation => (BehaviorProfile::Balanced, "crimson_noir"),
+            SystemTemplate::Custom => (BehaviorProfile::Balanced, "ocean_slate"),
+        };
+        spec.project.behavior_profile = default_profile;
+        if let Some(ref mut ui) = spec.ui_layout_spec {
+            ui.color_theme = theme_id.to_string();
+            if let Some(preset) = get_color_theme_preset(theme_id) {
+                ui.theme_mode = preset.theme_mode.to_string();
+                ui.palette = ColorPalette {
+                    primary: preset.primary.to_string(),
+                    secondary: preset.secondary.to_string(),
+                    background: preset.background.to_string(),
+                    surface: preset.surface.to_string(),
+                    text: preset.text.to_string(),
+                    border: preset.border.to_string(),
+                };
+            }
+        }
+
         spec
     }
 }
@@ -1339,3 +1398,12 @@ fn default_font_scale() -> String {
 fn default_density() -> String {
     "comfortable".to_string()
 }
+
+fn default_motion_style() -> String {
+    "calm".to_string()
+}
+
+fn default_color_theme() -> String {
+    "ocean_slate".to_string()
+}
+

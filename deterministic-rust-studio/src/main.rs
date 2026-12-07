@@ -781,6 +781,11 @@ fn cmd_wizard(args: &[String], initial_lang: Lang, lang_explicit: bool) -> Resul
             theme_mode,
             direction: if active_lang == Lang::Ar { "rtl" } else { "auto" }.to_string(),
             layout_preset,
+            font_scale: "medium".to_string(),
+            density: "comfortable".to_string(),
+            motion_style: "calm".to_string(),
+            confirm_destructive: true,
+            color_theme: "ocean_slate".to_string(),
             palette: ColorPalette {
                 primary,
                 secondary: "#0F766E".to_string(),

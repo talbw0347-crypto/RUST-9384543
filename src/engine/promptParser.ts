@@ -1,5 +1,6 @@
 import {
   Archetype,
+  BehaviorProfile,
   BlueprintSpec,
   EntitySpec,
   FieldConstraints,
@@ -17,8 +18,11 @@ import {
 } from './types';
 import { RepairReport, normalizeAndRepairBlueprint } from './normalizer';
 import {
+  getColorThemePreset,
   normalizeArabicSurface,
   pascalToSnake,
+  pickColorThemeForSeed,
+  pickLayoutPresetForSeed,
   sanitizePascalIdent,
   sanitizeSnakeIdent,
   semanticKey,
@@ -1199,7 +1203,30 @@ function isUiLayoutNounInContext(tokens: Token[], idx: number, stem: string): bo
   return false;
 }
 
-function detectUiTheme(tokens: Token[]): string {
+function detectBehaviorProfile(tokens: Token[], template: SystemTemplate): BehaviorProfile {
+  for (const tok of tokens) {
+    if (tok.kind !== 'word') continue;
+    const stem = stripAlKey(tok.key);
+    if (['صارم', 'تدقيق', 'strict', 'audit', 'strict_audit'].includes(stem)) {
+      return 'strict_audit';
+    }
+    if (['حمايه', 'مخزون_محمي', 'guard', 'resource_guard'].includes(stem)) {
+      return 'resource_guard';
+    }
+    if (['سريع', 'مباشر', 'fast', 'fast_ops'].includes(stem)) {
+      return 'fast_ops';
+    }
+    if (['متوازن', 'balanced'].includes(stem)) {
+      return 'balanced';
+    }
+  }
+  if (template === 'inventory' || template === 'store_pos') return 'resource_guard';
+  if (template === 'finance_ledger' || template === 'hr_directory') return 'strict_audit';
+  if (template === 'tasks_ops') return 'fast_ops';
+  return 'balanced';
+}
+
+function detectExplicitUiThemeMode(tokens: Token[]): string | null {
   for (const tok of tokens) {
     if (tok.kind !== 'word') continue;
     const stem = stripAlKey(tok.key);
@@ -1207,13 +1234,49 @@ function detectUiTheme(tokens: Token[]): string {
     if (['فاتح', 'فاتحه', 'نهاري', 'ابيض', 'light'].includes(stem)) return 'light';
     if (['داكن', 'داكنه', 'ليلي', 'ليليه', 'اسود', 'dark'].includes(stem)) return 'dark';
   }
-  return 'dark';
+  return null;
 }
 
-function detectUiPreset(tokens: Token[]): string {
+function detectUiColorTheme(
+  tokens: Token[],
+  projectName: string,
+  template: SystemTemplate,
+  explicitThemeMode: string | null,
+): string {
+  if (explicitThemeMode === 'high_contrast') return 'custom';
   for (const tok of tokens) {
     if (tok.kind !== 'word') continue;
     const stem = stripAlKey(tok.key);
+    if (['زمرد', 'زمردي', 'اخضر', 'emerald', 'emerald_forest'].includes(stem)) {
+      return 'emerald_forest';
+    }
+    if (['كهرمان', 'كهرماني', 'ذهبي', 'amber', 'amber_graphite'].includes(stem)) {
+      return 'amber_graphite';
+    }
+    if (['نيلي', 'بنفسجي', 'indigo', 'royal_indigo'].includes(stem)) {
+      return 'royal_indigo';
+    }
+    if (['رملي', 'sand', 'sand_light'].includes(stem)) {
+      return 'sand_light';
+    }
+    if (['قرمزي', 'احمر', 'crimson', 'crimson_noir'].includes(stem)) {
+      return 'crimson_noir';
+    }
+    if (['محيط', 'ازرق', 'ocean', 'ocean_slate'].includes(stem)) {
+      return 'ocean_slate';
+    }
+  }
+  if (explicitThemeMode === 'light') return 'sand_light';
+  return pickColorThemeForSeed(projectName, template).id;
+}
+
+function detectUiPreset(tokens: Token[], projectName: string, templateHint: string): string {
+  for (const tok of tokens) {
+    if (tok.kind !== 'word') continue;
+    const stem = stripAlKey(tok.key);
+    if (['شريط', 'علوي', 'topbar', 'compact_topbar'].includes(stem)) {
+      return 'compact_topbar';
+    }
     if (
       ['جدول', 'جداول', 'نموذج', 'نماذج', 'table', 'tables', 'forms', 'form_table', 'form'].includes(
         stem,
@@ -1237,7 +1300,7 @@ function detectUiPreset(tokens: Token[]): string {
     if (['لوحه', 'احصائيات', 'dashboard'].includes(stem)) return 'sidebar_dashboard';
     if (['قائمه', 'بيانات'].includes(stem)) return 'form_table';
   }
-  return 'split_workspace';
+  return pickLayoutPresetForSeed(projectName, templateHint);
 }
 
 function detectUiDirection(tokens: Token[], lang: StudioLang, entities: EntitySpec[]): string {
@@ -1331,32 +1394,39 @@ function buildConfiguredUi(
   enabled: boolean,
   tokens: Token[],
   entities: EntitySpec[],
+  template: SystemTemplate,
 ): UiLayoutSpec {
-  const theme_mode = detectUiTheme(tokens);
-  const layout_preset = detectUiPreset(tokens);
+  const explicitThemeMode = detectExplicitUiThemeMode(tokens);
+  const color_theme = detectUiColorTheme(tokens, projectName, template, explicitThemeMode);
+  const layout_preset = detectUiPreset(tokens, projectName, template);
   const direction = detectUiDirection(tokens, lang, entities);
+  const presetObj = getColorThemePreset(color_theme);
+  const theme_mode =
+    explicitThemeMode === 'high_contrast'
+      ? 'high_contrast'
+      : (explicitThemeMode ?? presetObj?.theme_mode ?? 'dark');
   const palette =
-    theme_mode === 'light'
+    explicitThemeMode === 'high_contrast'
       ? {
-          primary: '#1D4ED8',
-          secondary: '#0F766E',
-          background: '#F8FAFC',
-          surface: '#FFFFFF',
-          text: '#0F172A',
-          border: '#CBD5E1',
+          primary: '#FACC15',
+          secondary: '#38BDF8',
+          background: '#000000',
+          surface: '#111827',
+          text: '#FFFFFF',
+          border: '#FFFFFF',
         }
-      : theme_mode === 'high_contrast'
+      : presetObj
         ? {
-            primary: '#FACC15',
-            secondary: '#38BDF8',
-            background: '#000000',
-            surface: '#111827',
-            text: '#FFFFFF',
-            border: '#FFFFFF',
+            primary: presetObj.primary,
+            secondary: presetObj.secondary,
+            background: presetObj.background,
+            surface: presetObj.surface,
+            text: presetObj.text,
+            border: presetObj.border,
           }
         : {
-            primary: '#1D4ED8',
-            secondary: '#0F766E',
+            primary: '#2563EB',
+            secondary: '#0D9488',
             background: '#0F172A',
             surface: '#1E293B',
             text: '#F8FAFC',
@@ -1399,7 +1469,9 @@ function buildConfiguredUi(
     layout_preset,
     font_scale: detectUiFontScale(tokens),
     density: detectUiDensity(tokens),
+    motion_style: detectUiMotionStyle(tokens),
     confirm_destructive: true,
+    color_theme,
     palette,
     canvas_width: 1280,
     canvas_height: 800,
@@ -1432,6 +1504,25 @@ function detectUiDensity(tokens: Token[]): 'compact' | 'comfortable' | 'spacious
     if (['واسع', 'مريح', 'spacious'].includes(stem)) return 'spacious';
   }
   return 'comfortable';
+}
+
+function detectUiMotionStyle(tokens: Token[]): 'calm' | 'snappy' | 'none' {
+  const words = tokens
+    .filter((tok): tok is Extract<Token, { kind: 'word' }> => tok.kind === 'word')
+    .map((tok) => stripAlKey(tok.key));
+  for (let i = 0; i < words.length; i += 1) {
+    const stem = words[i];
+    const next = words[i + 1];
+    if (
+      (stem === 'بدون' || stem === 'بلا' || stem === 'لا') &&
+      (next === 'حركه' || next === 'حركات' || next === 'انيميشن' || next === 'motion')
+    ) {
+      return 'none';
+    }
+    if (['ساكن', 'ساكنه', 'معطله', 'معطل', 'static', 'reduced'].includes(stem)) return 'none';
+    if (['سريعه', 'سريع', 'خفيفه', 'خفيف', 'snappy', 'fast'].includes(stem)) return 'snappy';
+  }
+  return 'calm';
 }
 
 function detectSystemTemplate(
@@ -2063,6 +2154,7 @@ export function parsePromptToBlueprint(prompt: string): PromptParseResult {
   const detectedTemplate = detectSystemTemplate(projectName, archetype, entities);
   const detectedUnit = detectDefaultUnit(tokens, language, detectedTemplate);
   const detectedNumbering = detectNumberingMode(tokens);
+  const detectedBehavior = detectBehaviorProfile(tokens, detectedTemplate);
 
   const rawSpec: BlueprintSpec = {
     project: {
@@ -2076,6 +2168,7 @@ export function parsePromptToBlueprint(prompt: string): PromptParseResult {
       initial_seed_count: 3,
       numbering_mode: detectedNumbering,
       default_unit: detectedUnit,
+      behavior_profile: detectedBehavior,
     },
     red_line_rules: {
       forbid_unsafe: true,
@@ -2095,7 +2188,14 @@ export function parsePromptToBlueprint(prompt: string): PromptParseResult {
       schema_files: [],
       raw_image_files: [],
     },
-    ui_layout_spec: buildConfiguredUi(projectName, language, wantsUi, tokens, entities),
+    ui_layout_spec: buildConfiguredUi(
+      projectName,
+      language,
+      wantsUi,
+      tokens,
+      entities,
+      detectedTemplate,
+    ),
     file_protection: {
       preserve_user_blocks: true,
       generated_start_prefix: '// [GENERATED-START:',

@@ -1,24 +1,34 @@
 import React, { useState } from 'react';
 import { Plus, Trash2, Download, Upload, FileText } from 'lucide-react';
 import { parsePromptToBlueprint } from '../engine/promptParser';
+import { COLOR_THEME_PRESETS } from '../engine/rules';
 import {
   Archetype,
   ArchitectureStyle,
+  BehaviorProfile,
   BlueprintSpec,
   DeletePolicy,
   EntityKind,
   EntitySpec,
   FieldSpec,
   OperationSpec,
+  RecordNumberingMode,
   RelationEffectKind,
   RelationSpec,
   StudioLang,
+  SystemTemplate,
+  UiColorTheme,
+  UiDensity,
   UiDirection,
+  UiFontScale,
   UiLayoutPreset,
+  UiMotionStyle,
   UiThemeMode,
+  createSystemTemplateBlueprint,
 } from '../engine/types';
+import { ProjectIntakeReportForm } from './ProjectIntakeReportForm';
 
-type SlotSection = 'project' | 'entities' | 'operations' | 'ui' | 'protection' | 'json';
+type SlotSection = 'intake' | 'project' | 'entities' | 'operations' | 'ui' | 'protection' | 'json';
 
 interface BlueprintEditorProps {
   spec: BlueprintSpec;
@@ -45,7 +55,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
 }) => {
   const isAr = (spec.project.language ?? 'en') === 'ar';
   const effectiveJsonSpec = normalizedSpec ?? spec;
-  const [section, setSection] = useState<SlotSection>('project');
+  const [section, setSection] = useState<SlotSection>('intake');
   const [rawJsonText, setRawJsonText] = useState<string>(() =>
     JSON.stringify(effectiveJsonSpec, null, 2),
   );
@@ -300,6 +310,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
 
   const subTabs: Array<{ id: SlotSection; label: string }> = isAr
     ? [
+        { id: 'intake', label: '00. تقرير المشروع الموجّه (سهل)' },
         { id: 'project', label: '01. الهوية والخطوط الحمراء' },
         { id: 'entities', label: `02. الكيانات (${spec.entities.length})` },
         { id: 'operations', label: `03. العمليات (${spec.operations.length})` },
@@ -308,6 +319,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
         { id: 'json', label: '06. JSON الخام' },
       ]
     : [
+        { id: 'intake', label: '00. Guided Report (Easy)' },
         { id: 'project', label: '01. Project & Red-Line Rules' },
         { id: 'entities', label: `02. Entities (${spec.entities.length})` },
         { id: 'operations', label: `03. Operations (${spec.operations.length})` },
@@ -358,23 +370,41 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
         </div>
       </div>
 
+      {section === 'intake' && (
+        <ProjectIntakeReportForm
+          lang={spec.project.language ?? 'ar'}
+          onApplyBlueprint={(nextSpec) => {
+            onChange(nextSpec);
+            setAllowedInput(nextSpec.red_line_rules.allowed_dependencies.join(', '));
+            setForbiddenInput(nextSpec.red_line_rules.forbidden_dependencies.join(', '));
+          }}
+          onOpenTechnicalEditor={() => switchSection('project')}
+        />
+      )}
+
       {section === 'project' && (
         <div className="space-y-6">
-          <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          <details className="rounded-xl border border-slate-200 bg-white p-5">
+            <summary className="cursor-pointer list-none flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900">
                   {isAr
-                    ? 'المحلل الحتمي للنصوص (from-prompt — أوفلاين 100%)'
-                    : 'Deterministic Offline Prompt-to-Blueprint (from-prompt)'}
+                    ? 'محلل النصوص المباشر (خيار متقدّم — أوفلاين 100%)'
+                    : 'Direct Prompt Parser (Advanced — 100% Offline)'}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
                   {isAr
-                    ? 'يحوّل الوصف العربي أو الإنجليزي عبر القواعد والقاموس المحلي إلى كيانات وعمليات Rust صالحة بدون أي شبكة.'
-                    : 'Rule-and-dictionary parser converting Arabic or English text directly into typed entities and operations offline.'}
+                    ? 'مخصّص لصياغة الكيانات والحقول نصياً بصيغة مهيكلة، بينما يغطي تبويب التقرير الموجّه الإدخال البسيط.'
+                    : 'Optional structured text parser; use Guided Report (00) for plain-language setup.'}
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <span className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600">
+                {isAr ? 'فتح / طي المحلل' : 'Toggle Parser'}
+              </span>
+            </summary>
+
+            <div className="mt-4 space-y-3 border-t border-slate-100 pt-4">
+              <div className="flex flex-wrap items-center justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => {
@@ -408,18 +438,18 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
                   {isAr ? 'تحليل وبناء المخطط' : 'Parse Prompt -> Blueprint'}
                 </button>
               </div>
+              <textarea
+                rows={2}
+                dir="auto"
+                value={promptInput}
+                onChange={(e) => setPromptInput(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+              />
+              {promptError && (
+                <p className="text-xs font-medium text-red-700">{promptError}</p>
+              )}
             </div>
-            <textarea
-              rows={2}
-              dir="auto"
-              value={promptInput}
-              onChange={(e) => setPromptInput(e.target.value)}
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
-            />
-            {promptError && (
-              <p className="text-xs font-medium text-red-700">{promptError}</p>
-            )}
-          </section>
+          </details>
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
@@ -509,6 +539,111 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
                   <option value="ar">العربية (ar / RTL تلقائي)</option>
                 </select>
               </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-slate-700">
+                  {isAr ? 'قالب النظام الأساسي' : 'System Template'}
+                </span>
+                <select
+                  dir="ltr"
+                  value={spec.project.system_template ?? 'custom'}
+                  onChange={(e) => {
+                    const tpl = e.target.value as SystemTemplate;
+                    const loaded = createSystemTemplateBlueprint(tpl, spec.project.language ?? 'en');
+                    setAllowedInput(loaded.red_line_rules.allowed_dependencies.join(', '));
+                    setForbiddenInput(loaded.red_line_rules.forbidden_dependencies.join(', '));
+                    onChange(loaded);
+                  }}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                >
+                  <option value="custom">custom</option>
+                  <option value="inventory">inventory</option>
+                  <option value="store_pos">store_pos</option>
+                  <option value="finance_ledger">finance_ledger</option>
+                  <option value="hr_directory">hr_directory</option>
+                  <option value="tasks_ops">tasks_ops</option>
+                  <option value="simulation">simulation</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-slate-700">
+                  {isAr ? 'ملف السلوك (behavior_profile)' : 'Behavior Profile'}
+                </span>
+                <select
+                  dir="ltr"
+                  value={spec.project.behavior_profile ?? 'balanced'}
+                  onChange={(e) => updateProject('behavior_profile', e.target.value as BehaviorProfile)}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                >
+                  <option value="balanced">
+                    {isAr ? 'balanced (متوازن - protect)' : 'balanced (default safe)'}
+                  </option>
+                  <option value="strict_audit">
+                    {isAr ? 'strict_audit (تدقيق صارم)' : 'strict_audit (strict checks)'}
+                  </option>
+                  <option value="resource_guard">
+                    {isAr ? 'resource_guard (حماية الموارد)' : 'resource_guard (tight limits)'}
+                  </option>
+                  <option value="fast_ops">
+                    {isAr ? 'fast_ops (تشغيل سريع + cascade آمن)' : 'fast_ops (cascade inference)'}
+                  </option>
+                </select>
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-slate-700">
+                  {isAr ? 'نظام الترقيم (0-9)' : 'Record Numbering (0-9)'}
+                </span>
+                <select
+                  dir="ltr"
+                  value={spec.project.numbering_mode ?? 'sequential'}
+                  onChange={(e) =>
+                    updateProject('numbering_mode', e.target.value as RecordNumberingMode)
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                >
+                  <option value="sequential">sequential (1, 2, 3)</option>
+                  <option value="padded_code">padded_code (001, 002)</option>
+                  <option value="prefixed_year">prefixed_year (2026-001)</option>
+                </select>
+              </label>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700">
+                    {isAr ? 'البذور الأولية (0-50)' : 'Seed Count (0-50)'}
+                  </span>
+                  <input
+                    dir="ltr"
+                    type="number"
+                    min={0}
+                    max={50}
+                    value={spec.project.initial_seed_count ?? 3}
+                    onChange={(e) =>
+                      updateProject(
+                        'initial_seed_count',
+                        Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                      )
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm tabular-nums text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700">
+                    {isAr ? 'الوحدة الافتراضية' : 'Default Unit'}
+                  </span>
+                  <input
+                    dir="auto"
+                    type="text"
+                    value={spec.project.default_unit ?? ''}
+                    onChange={(e) => updateProject('default_unit', e.target.value)}
+                    placeholder={isAr ? 'قطعة / ر.س' : 'pcs / USD'}
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                  />
+                </label>
+              </div>
             </div>
 
             <label className="flex items-start gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 cursor-pointer">
@@ -1530,6 +1665,9 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
                     <option value="card_grid">
                       {isAr ? 'card_grid (شبكة بطاقات)' : 'card_grid'}
                     </option>
+                    <option value="compact_topbar">
+                      {isAr ? 'compact_topbar (شريط علوي مدمج)' : 'compact_topbar'}
+                    </option>
                   </select>
                 </label>
 
@@ -1572,6 +1710,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
                         ui_layout_spec: {
                           ...spec.ui_layout_spec!,
                           theme_mode: nextTheme,
+                          color_theme: nextTheme === 'light' ? 'sand_light' : 'custom',
                           palette: presetPalettes[nextTheme],
                         },
                       });
@@ -1610,6 +1749,147 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
                 </label>
               </div>
 
+              {/* Curated Color Themes + Typography/Density */}
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
+                    {isAr ? 'ثيمات الألوان المنسّقة للتطبيق المولّد' : 'Curated Generated UI Color Themes'}
+                  </span>
+                  <span dir="ltr" className="font-mono text-[11px] text-slate-500">
+                    {spec.ui_layout_spec.color_theme ?? 'ocean_slate'}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {COLOR_THEME_PRESETS.map((preset) => {
+                    const active = (spec.ui_layout_spec!.color_theme ?? 'ocean_slate') === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() =>
+                          onChange({
+                            ...spec,
+                            ui_layout_spec: {
+                              ...spec.ui_layout_spec!,
+                              color_theme: preset.id as UiColorTheme,
+                              theme_mode: preset.theme_mode,
+                              palette: {
+                                primary: preset.primary,
+                                secondary: preset.secondary,
+                                background: preset.background,
+                                surface: preset.surface,
+                                text: preset.text,
+                                border: preset.border,
+                              },
+                            },
+                          })
+                        }
+                        className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-all ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 text-blue-900 ring-1 ring-blue-600'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span
+                          className="h-3.5 w-3.5 rounded-full border border-black/15"
+                          style={{ backgroundColor: preset.primary }}
+                        />
+                        <span>{isAr ? preset.label_ar : preset.label_en}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-slate-700">
+                      {isAr ? 'نوع الحركة (motion_style)' : 'Motion Style'}
+                    </span>
+                    <select
+                      value={spec.ui_layout_spec.motion_style ?? 'calm'}
+                      onChange={(e) =>
+                        onChange({
+                          ...spec,
+                          ui_layout_spec: {
+                            ...spec.ui_layout_spec!,
+                            motion_style: e.target.value as UiMotionStyle,
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="calm">{isAr ? 'calm (هادئة)' : 'calm'}</option>
+                      <option value="snappy">{isAr ? 'snappy (خفيفة/سريعة)' : 'snappy'}</option>
+                      <option value="none">{isAr ? 'none (معطّلة)' : 'none'}</option>
+                    </select>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-slate-700">
+                      {isAr ? 'حجم الخط (font_scale)' : 'Font Scale'}
+                    </span>
+                    <select
+                      value={spec.ui_layout_spec.font_scale ?? 'medium'}
+                      onChange={(e) =>
+                        onChange({
+                          ...spec,
+                          ui_layout_spec: {
+                            ...spec.ui_layout_spec!,
+                            font_scale: e.target.value as UiFontScale,
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="small">{isAr ? 'small (صغير)' : 'small'}</option>
+                      <option value="medium">{isAr ? 'medium (متوسط)' : 'medium'}</option>
+                      <option value="large">{isAr ? 'large (كبير)' : 'large'}</option>
+                    </select>
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium text-slate-700">
+                      {isAr ? 'كثافة الواجهة (density)' : 'UI Density'}
+                    </span>
+                    <select
+                      value={spec.ui_layout_spec.density ?? 'comfortable'}
+                      onChange={(e) =>
+                        onChange({
+                          ...spec,
+                          ui_layout_spec: {
+                            ...spec.ui_layout_spec!,
+                            density: e.target.value as UiDensity,
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="compact">{isAr ? 'compact (مكثف)' : 'compact'}</option>
+                      <option value="comfortable">{isAr ? 'comfortable (مريح)' : 'comfortable'}</option>
+                      <option value="spacious">{isAr ? 'spacious (واسع)' : 'spacious'}</option>
+                    </select>
+                  </label>
+
+                  <label className="flex items-center gap-2 self-end rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={spec.ui_layout_spec.confirm_destructive ?? true}
+                      onChange={(e) =>
+                        onChange({
+                          ...spec,
+                          ui_layout_spec: {
+                            ...spec.ui_layout_spec!,
+                            confirm_destructive: e.target.checked,
+                          },
+                        })
+                      }
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                    />
+                    <span>{isAr ? 'تأكيد الحذف (confirm_destructive)' : 'Confirm Destructive'}</span>
+                  </label>
+                </div>
+              </div>
+
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
                 {(['primary', 'secondary', 'background', 'surface', 'text', 'border'] as const).map(
                   (token) => (
@@ -1631,6 +1911,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
                               ...spec,
                               ui_layout_spec: {
                                 ...spec.ui_layout_spec!,
+                                color_theme: 'custom',
                                 palette: {
                                   ...spec.ui_layout_spec!.palette,
                                   [token]: e.target.value.toUpperCase(),
@@ -1648,6 +1929,7 @@ export const BlueprintEditor: React.FC<BlueprintEditorProps> = ({
                               ...spec,
                               ui_layout_spec: {
                                 ...spec.ui_layout_spec!,
+                                color_theme: 'custom',
                                 palette: {
                                   ...spec.ui_layout_spec!.palette,
                                   [token]: e.target.value,
