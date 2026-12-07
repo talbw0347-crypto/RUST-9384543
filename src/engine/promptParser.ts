@@ -6,7 +6,9 @@ import {
   FieldSpec,
   OperationSpec,
   ParamSpec,
+  RecordNumberingMode,
   StudioLang,
+  SystemTemplate,
   UiLayoutSpec,
   ValidationReport,
   containsArabicText,
@@ -1395,11 +1397,107 @@ function buildConfiguredUi(
     theme_mode,
     direction,
     layout_preset,
+    font_scale: detectUiFontScale(tokens),
+    density: detectUiDensity(tokens),
+    confirm_destructive: true,
     palette,
     canvas_width: 1280,
     canvas_height: 800,
     regions,
   };
+}
+
+function detectUiFontScale(tokens: Token[]): 'small' | 'medium' | 'large' {
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.kind !== 'word') continue;
+    const stem = stripAlKey(tok.key);
+    const prev = i > 0 ? tokens[i - 1] : null;
+    const prevStem = prev && prev.kind === 'word' ? stripAlKey(prev.key) : '';
+    if (['كبير', 'كبيره', 'عريض', 'large'].includes(stem) && ['خط', 'حجم', 'font'].includes(prevStem)) {
+      return 'large';
+    }
+    if (['صغير', 'صغيره', 'دقيق', 'small'].includes(stem) && ['خط', 'حجم', 'font'].includes(prevStem)) {
+      return 'small';
+    }
+  }
+  return 'medium';
+}
+
+function detectUiDensity(tokens: Token[]): 'compact' | 'comfortable' | 'spacious' {
+  for (const tok of tokens) {
+    if (tok.kind !== 'word') continue;
+    const stem = stripAlKey(tok.key);
+    if (['مضغوط', 'مكثف', 'compact'].includes(stem)) return 'compact';
+    if (['واسع', 'مريح', 'spacious'].includes(stem)) return 'spacious';
+  }
+  return 'comfortable';
+}
+
+function detectSystemTemplate(
+  projectName: string,
+  archetype: Archetype,
+  entities: EntitySpec[],
+): SystemTemplate {
+  if (archetype === 'simulation_core') return 'simulation';
+  const lower = projectName.toLowerCase();
+  if (
+    lower.includes('store') ||
+    lower.includes('shop') ||
+    entities.some((e) => e.name === 'Product' || e.name === 'Order')
+  ) {
+    return 'store_pos';
+  }
+  if (
+    lower.includes('inventory') ||
+    lower.includes('warehouse') ||
+    entities.some((e) => e.name === 'WarehouseItem')
+  ) {
+    return 'inventory';
+  }
+  if (
+    lower.includes('finance') ||
+    lower.includes('ledger') ||
+    entities.some((e) => e.name === 'LedgerEntry' || e.name === 'Invoice' || e.name === 'Account')
+  ) {
+    return 'finance_ledger';
+  }
+  if (lower.includes('hr') || lower.includes('employee') || entities.some((e) => e.name === 'Employee')) {
+    return 'hr_directory';
+  }
+  if (entities.some((e) => e.name === 'Task')) {
+    return 'tasks_ops';
+  }
+  return 'custom';
+}
+
+function detectNumberingMode(tokens: Token[]): RecordNumberingMode {
+  for (const tok of tokens) {
+    if (tok.kind !== 'word') continue;
+    const stem = stripAlKey(tok.key);
+    if (['كود', 'رمز', 'padded', 'code'].includes(stem)) return 'padded_code';
+    if (['سنوي', 'سنه', 'year'].includes(stem)) return 'prefixed_year';
+  }
+  return 'sequential';
+}
+
+function detectDefaultUnit(tokens: Token[], lang: StudioLang, template: SystemTemplate): string {
+  for (const tok of tokens) {
+    if (tok.kind !== 'word') continue;
+    const stem = stripAlKey(tok.key);
+    if (['ريال', 'sar'].includes(stem)) return lang === 'ar' ? 'ر.س' : 'SAR';
+    if (['دولار', 'usd'].includes(stem)) return 'USD';
+    if (['يورو', 'eur'].includes(stem)) return 'EUR';
+    if (['درهم', 'aed'].includes(stem)) return lang === 'ar' ? 'د.إ' : 'AED';
+    if (['دينار', 'kwd'].includes(stem)) return lang === 'ar' ? 'د.ك' : 'KWD';
+    if (['جنيه', 'egp'].includes(stem)) return lang === 'ar' ? 'ج.م' : 'EGP';
+  }
+  if (template === 'store_pos' || template === 'finance_ledger' || template === 'hr_directory') {
+    return lang === 'ar' ? 'ر.س' : 'USD';
+  }
+  if (template === 'inventory') return lang === 'ar' ? 'قطعة' : 'pcs';
+  if (template === 'tasks_ops') return lang === 'ar' ? 'ساعة' : 'hrs';
+  return '';
 }
 
 export interface PromptParseResult {
@@ -1962,6 +2060,10 @@ export function parsePromptToBlueprint(prompt: string): PromptParseResult {
     }
   }
 
+  const detectedTemplate = detectSystemTemplate(projectName, archetype, entities);
+  const detectedUnit = detectDefaultUnit(tokens, language, detectedTemplate);
+  const detectedNumbering = detectNumberingMode(tokens);
+
   const rawSpec: BlueprintSpec = {
     project: {
       name: projectName,
@@ -1970,6 +2072,10 @@ export function parsePromptToBlueprint(prompt: string): PromptParseResult {
       architecture_style: 'modular',
       offline_only: true,
       language,
+      system_template: detectedTemplate,
+      initial_seed_count: 3,
+      numbering_mode: detectedNumbering,
+      default_unit: detectedUnit,
     },
     red_line_rules: {
       forbid_unsafe: true,

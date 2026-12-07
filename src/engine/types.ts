@@ -4,6 +4,18 @@ export type EntityKind = 'struct' | 'enum';
 export type Severity = 'error' | 'warning';
 export type StudioLang = 'en' | 'ar';
 
+export type SystemTemplate =
+  | 'custom'
+  | 'inventory'
+  | 'store_pos'
+  | 'finance_ledger'
+  | 'hr_directory'
+  | 'tasks_ops'
+  | 'simulation';
+export type RecordNumberingMode = 'sequential' | 'padded_code' | 'prefixed_year';
+export type UiFontScale = 'small' | 'medium' | 'large';
+export type UiDensity = 'compact' | 'comfortable' | 'spacious';
+
 export interface ProjectSpec {
   name: string;
   version: string;
@@ -11,6 +23,10 @@ export interface ProjectSpec {
   architecture_style: ArchitectureStyle;
   offline_only: boolean;
   language: StudioLang;
+  system_template?: SystemTemplate;
+  initial_seed_count?: number;
+  numbering_mode?: RecordNumberingMode;
+  default_unit?: string;
 }
 
 export interface RedLineRules {
@@ -112,6 +128,9 @@ export interface UiLayoutSpec {
   theme_mode: UiThemeMode | string;
   direction: UiDirection | string;
   layout_preset: UiLayoutPreset | string;
+  font_scale?: UiFontScale | string;
+  density?: UiDensity | string;
+  confirm_destructive?: boolean;
   palette: ColorPalette;
   canvas_width: number;
   canvas_height: number;
@@ -381,6 +400,10 @@ export function createTemplateBlueprint(lang: StudioLang = 'en'): BlueprintSpec 
       architecture_style: 'modular',
       offline_only: true,
       language: lang,
+      system_template: 'inventory',
+      initial_seed_count: 3,
+      numbering_mode: 'sequential',
+      default_unit: isAr ? 'قطعة' : 'pcs',
     },
     red_line_rules: {
       forbid_unsafe: true,
@@ -491,8 +514,11 @@ export function createTemplateBlueprint(lang: StudioLang = 'en'): BlueprintSpec 
       enabled: true,
       title: isAr ? 'لوحة تحكم المخزون المحلي' : 'Offline Inventory Control Panel',
       theme_mode: 'dark',
-      direction: 'auto',
+      direction: isAr ? 'rtl' : 'auto',
       layout_preset: 'sidebar_dashboard',
+      font_scale: 'medium',
+      density: 'comfortable',
+      confirm_destructive: true,
       palette: {
         primary: '#1D4ED8',
         secondary: '#0F766E',
@@ -546,4 +572,374 @@ export function createTemplateBlueprint(lang: StudioLang = 'en'): BlueprintSpec 
       user_end_prefix: '// [USER-CODE-END:',
     },
   };
+}
+
+export function createSystemTemplateBlueprint(
+  template: SystemTemplate,
+  lang: StudioLang = 'ar',
+): BlueprintSpec {
+  const isAr = lang === 'ar';
+  const spec = createTemplateBlueprint(lang);
+  spec.project.system_template = template;
+
+  if (template === 'custom') {
+    spec.project.name = 'custom_offline_app';
+    spec.project.default_unit = isAr ? 'وحدة' : 'unit';
+    if (spec.ui_layout_spec) {
+      spec.ui_layout_spec.title = isAr ? 'تطبيق إداري مخصص' : 'Custom Workspace App';
+    }
+    return spec;
+  }
+
+  if (template === 'inventory') {
+    return spec;
+  }
+
+  if (template === 'store_pos') {
+    spec.project.name = 'offline_store_pos';
+    spec.project.numbering_mode = 'padded_code';
+    spec.project.default_unit = isAr ? 'ر.س' : 'USD';
+    spec.entities = [
+      {
+        name: 'Product',
+        kind: 'struct',
+        description: isAr ? 'بيانات المنتج والكمية المتاحة في المتجر' : 'Store product catalog record',
+        fields: [
+          {
+            name: 'name',
+            field_type: 'String',
+            required: true,
+            constraints: { min_len: 2, max_len: 120, non_empty: true, range_min: null, range_max: null },
+          },
+          {
+            name: 'price',
+            field_type: 'f64',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: 0, range_max: null },
+          },
+          {
+            name: 'stock',
+            field_type: 'u64',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: 0, range_max: null },
+          },
+        ],
+        variants: [],
+      },
+      {
+        name: 'Order',
+        kind: 'struct',
+        description: isAr ? 'طلب بيع مرتبط بالمنتج ويخصم من المخزون تلقائياً' : 'Sales order linked to product stock',
+        fields: [
+          {
+            name: 'product_name',
+            field_type: 'String',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: true, range_min: null, range_max: null },
+          },
+          {
+            name: 'quantity',
+            field_type: 'u64',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: 1, range_max: null },
+          },
+          {
+            name: 'customer_name',
+            field_type: 'String',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: true, range_min: null, range_max: null },
+          },
+        ],
+        variants: [],
+      },
+    ];
+    spec.operations = [
+      {
+        name: 'create_order',
+        description: isAr ? 'إنشاء طلب بيع والتحقق من توفر الكمية' : 'Validate and create store order',
+        input_entity: 'Order',
+        params: [],
+        output_type: 'Order',
+        error_variant: 'OrderValidation',
+        preconditions: ['product stock is sufficient'],
+        postconditions: ['decrements product stock'],
+      },
+    ];
+    spec.relations = [
+      {
+        name: 'order_product_ref',
+        source_entity: 'Order',
+        source_field: 'product_name',
+        target_entity: 'Product',
+        target_field: 'name',
+        on_delete: 'restrict',
+        effect: 'decrement_target',
+        source_delta_field: 'quantity',
+        target_value_field: 'stock',
+      },
+    ];
+    if (spec.ui_layout_spec) {
+      spec.ui_layout_spec.title = isAr ? 'نظام المتجر ونقاط البيع' : 'Store & POS Manager';
+    }
+    return spec;
+  }
+
+  if (template === 'finance_ledger') {
+    spec.project.name = 'offline_ledger_cli';
+    spec.project.numbering_mode = 'prefixed_year';
+    spec.project.default_unit = isAr ? 'ر.س' : 'USD';
+    spec.entities = [
+      {
+        name: 'LedgerEntry',
+        kind: 'struct',
+        description: isAr ? 'قيد مالي أو تدقيقي محلي' : 'Validated offline financial or audit record',
+        fields: [
+          {
+            name: 'entry_id',
+            field_type: 'String',
+            required: true,
+            constraints: { min_len: 3, max_len: 64, non_empty: true, range_min: null, range_max: null },
+          },
+          {
+            name: 'amount',
+            field_type: 'f64',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: 0, range_max: 1_000_000_000 },
+          },
+          {
+            name: 'notes',
+            field_type: 'Option<String>',
+            required: false,
+            constraints: { min_len: null, max_len: 256, non_empty: false, range_min: null, range_max: null },
+          },
+        ],
+        variants: [],
+      },
+      {
+        name: 'EntryStatus',
+        kind: 'enum',
+        description: isAr ? 'حالة اعتماد القيد المالي' : 'Deterministic entry lifecycle state',
+        fields: [],
+        variants: ['Pending', 'Verified', 'Archived'],
+      },
+    ];
+    spec.operations = [
+      {
+        name: 'record_entry',
+        description: isAr ? 'التحقق من القيد المالي وتسجيله محلياً' : 'Validate and normalize a ledger entry offline',
+        input_entity: 'LedgerEntry',
+        params: [{ name: 'operator_id', param_type: 'String' }],
+        output_type: 'String',
+        error_variant: 'LedgerValidation',
+        preconditions: ['entry_id is non-empty'],
+        postconditions: ['returns normalized entry_id'],
+      },
+    ];
+    spec.relations = [];
+    if (spec.ui_layout_spec) {
+      spec.ui_layout_spec.title = isAr ? 'سجل الحسابات والقيود المالية' : 'Offline Finance Ledger';
+    }
+    return spec;
+  }
+
+  if (template === 'hr_directory') {
+    spec.project.name = 'offline_hr_directory';
+    spec.project.default_unit = isAr ? 'ر.س' : 'USD';
+    spec.entities = [
+      {
+        name: 'Employee',
+        kind: 'struct',
+        description: isAr ? 'ملف الموظف والراتب والقسم' : 'Employee directory record',
+        fields: [
+          {
+            name: 'name',
+            field_type: 'String',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: true, range_min: null, range_max: null },
+          },
+          {
+            name: 'department',
+            field_type: 'String',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: true, range_min: null, range_max: null },
+          },
+          {
+            name: 'salary',
+            field_type: 'f64',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: 0, range_max: null },
+          },
+          {
+            name: 'active',
+            field_type: 'bool',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: null, range_max: null },
+          },
+        ],
+        variants: [],
+      },
+      {
+        name: 'Department',
+        kind: 'struct',
+        description: isAr ? 'إدارة الأقسام والميزانيات' : 'Organization department',
+        fields: [
+          {
+            name: 'name',
+            field_type: 'String',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: true, range_min: null, range_max: null },
+          },
+          {
+            name: 'budget',
+            field_type: 'f64',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: 0, range_max: null },
+          },
+        ],
+        variants: [],
+      },
+    ];
+    spec.operations = [
+      {
+        name: 'register_employee',
+        description: isAr ? 'إضافة موظف والتحقق من بياناته' : 'Validate and register employee',
+        input_entity: 'Employee',
+        params: [],
+        output_type: 'Employee',
+        error_variant: 'HrValidation',
+        preconditions: ['name is non-empty'],
+        postconditions: ['employee saved locally'],
+      },
+    ];
+    spec.relations = [
+      {
+        name: 'employee_department_ref',
+        source_entity: 'Employee',
+        source_field: 'department',
+        target_entity: 'Department',
+        target_field: 'name',
+        on_delete: 'restrict',
+        effect: 'reference_only',
+        source_delta_field: null,
+        target_value_field: null,
+      },
+    ];
+    if (spec.ui_layout_spec) {
+      spec.ui_layout_spec.title = isAr ? 'نظام الموارد البشرية والموظفين' : 'HR & Employee Directory';
+    }
+    return spec;
+  }
+
+  if (template === 'tasks_ops') {
+    spec.project.name = 'offline_tasks_board';
+    spec.project.default_unit = isAr ? 'ساعة' : 'hrs';
+    spec.entities = [
+      {
+        name: 'Task',
+        kind: 'struct',
+        description: isAr ? 'مهمة عمل وحالتها ومدتها' : 'Tracked operational task',
+        fields: [
+          {
+            name: 'title',
+            field_type: 'String',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: true, range_min: null, range_max: null },
+          },
+          {
+            name: 'priority',
+            field_type: 'u64',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: 1, range_max: 5 },
+          },
+          {
+            name: 'estimated_hours',
+            field_type: 'f64',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: 0, range_max: null },
+          },
+          {
+            name: 'completed',
+            field_type: 'bool',
+            required: true,
+            constraints: { min_len: null, max_len: null, non_empty: false, range_min: null, range_max: null },
+          },
+        ],
+        variants: [],
+      },
+      {
+        name: 'TaskStatus',
+        kind: 'enum',
+        description: isAr ? 'حالة تنفيذ المهمة' : 'Task execution status',
+        fields: [],
+        variants: ['Todo', 'InProgress', 'Done'],
+      },
+    ];
+    spec.operations = [
+      {
+        name: 'create_task',
+        description: isAr ? 'إضافة مهمة جديدة والتحقق من أولويتها' : 'Create and validate task',
+        input_entity: 'Task',
+        params: [],
+        output_type: 'Task',
+        error_variant: 'TaskValidation',
+        preconditions: ['title is non-empty'],
+        postconditions: ['task added offline'],
+      },
+    ];
+    spec.relations = [];
+    if (spec.ui_layout_spec) {
+      spec.ui_layout_spec.title = isAr ? 'لوحة المهام والمتابعة' : 'Tasks & Operations Board';
+      spec.ui_layout_spec.layout_preset = 'card_grid';
+    }
+    return spec;
+  }
+
+  spec.project.name = 'offline_simulation_core';
+  spec.project.archetype = 'simulation_core';
+  spec.project.default_unit = isAr ? 'وحدة' : 'unit';
+  spec.entities = [
+    {
+      name: 'Particle',
+      kind: 'struct',
+      description: isAr ? 'عنصر محاكاة رقمية بخصائص الكتلة والسرعة' : 'Deterministic simulation particle',
+      fields: [
+        {
+          name: 'name',
+          field_type: 'String',
+          required: true,
+          constraints: { min_len: null, max_len: null, non_empty: true, range_min: null, range_max: null },
+        },
+        {
+          name: 'mass',
+          field_type: 'f64',
+          required: true,
+          constraints: { min_len: null, max_len: null, non_empty: false, range_min: 0, range_max: null },
+        },
+        {
+          name: 'velocity',
+          field_type: 'f64',
+          required: true,
+          constraints: { min_len: null, max_len: null, non_empty: false, range_min: null, range_max: null },
+        },
+      ],
+      variants: [],
+    },
+  ];
+  spec.operations = [
+    {
+      name: 'step_particle',
+      description: isAr ? 'حساب خطوة المحاكاة الحتمية' : 'Step deterministic particle metric',
+      input_entity: 'Particle',
+      params: [{ name: 'delta_time', param_type: 'f64' }],
+      output_type: 'f64',
+      error_variant: 'SimulationError',
+      preconditions: ['delta_time is finite'],
+      postconditions: ['returns finite energy metric'],
+    },
+  ];
+  spec.relations = [];
+  if (spec.ui_layout_spec) {
+    spec.ui_layout_spec.title = isAr ? 'مختبر المحاكاة الحتمية' : 'Deterministic Simulation Lab';
+  }
+  return spec;
 }

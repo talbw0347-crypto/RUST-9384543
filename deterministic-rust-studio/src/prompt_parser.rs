@@ -9,7 +9,8 @@ use crate::rules::{
 use crate::schema::{
     Archetype, ArchitectureStyle, BlueprintSpec, ColorPalette, EntityKind, EntitySpec,
     FieldConstraints, FieldSpec, FieldType, FileProtectionSpec, LayoutRegion, OperationSpec,
-    ParamSpec, ProjectSpec, RedLineRules, SeedSourcesSpec, UiLayoutSpec,
+    ParamSpec, ProjectSpec, RecordNumberingMode, RedLineRules, SeedSourcesSpec, SystemTemplate,
+    UiLayoutSpec,
 };
 use crate::validator::validate_blueprint;
 
@@ -533,6 +534,10 @@ pub fn parse_prompt_to_blueprint(prompt: &str) -> Result<BlueprintSpec, StudioEr
         &entities,
     ));
 
+    let detected_template = detect_system_template(&project_name, archetype, &entities);
+    let detected_unit = detect_default_unit(&tokens, language, detected_template);
+    let detected_numbering = detect_numbering_mode(&tokens);
+
     let mut spec = BlueprintSpec {
         project: ProjectSpec {
             name: project_name,
@@ -541,6 +546,10 @@ pub fn parse_prompt_to_blueprint(prompt: &str) -> Result<BlueprintSpec, StudioEr
             architecture_style: ArchitectureStyle::Modular,
             offline_only: true,
             language,
+            system_template: detected_template,
+            initial_seed_count: 3,
+            numbering_mode: detected_numbering,
+            default_unit: detected_unit,
         },
         red_line_rules: RedLineRules::default(),
         entities,
@@ -1952,10 +1961,127 @@ fn build_configured_ui(
         theme_mode,
         direction,
         layout_preset,
+        font_scale: detect_ui_font_scale(tokens),
+        density: detect_ui_density(tokens),
+        confirm_destructive: true,
         palette,
         canvas_width: 1280,
         canvas_height: 800,
         regions,
+    }
+}
+
+fn detect_ui_font_scale(tokens: &[Token]) -> String {
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let Token::Word { key, .. } = tok {
+            let stem = strip_al_key(key);
+            if matches!(stem, "كبير" | "كبيره" | "عريض" | "large") {
+                if let Some(Token::Word { key: prev_k, .. }) = idx.checked_sub(1).and_then(|p| tokens.get(p)) {
+                    if matches!(strip_al_key(prev_k), "خط" | "حجم" | "font") {
+                        return "large".to_string();
+                    }
+                }
+            }
+            if matches!(stem, "صغير" | "صغيره" | "دقيق" | "small") {
+                if let Some(Token::Word { key: prev_k, .. }) = idx.checked_sub(1).and_then(|p| tokens.get(p)) {
+                    if matches!(strip_al_key(prev_k), "خط" | "حجم" | "font") {
+                        return "small".to_string();
+                    }
+                }
+            }
+        }
+    }
+    "medium".to_string()
+}
+
+fn detect_ui_density(tokens: &[Token]) -> String {
+    for tok in tokens {
+        if let Token::Word { key, .. } = tok {
+            let stem = strip_al_key(key);
+            if matches!(stem, "مضغوط" | "مكثف" | "compact") {
+                return "compact".to_string();
+            }
+            if matches!(stem, "واسع" | "مريح" | "spacious") {
+                return "spacious".to_string();
+            }
+        }
+    }
+    "comfortable".to_string()
+}
+
+fn detect_system_template(
+    project_name: &str,
+    archetype: Archetype,
+    entities: &[EntitySpec],
+) -> SystemTemplate {
+    if archetype == Archetype::SimulationCore {
+        return SystemTemplate::Simulation;
+    }
+    let lower = project_name.to_ascii_lowercase();
+    if lower.contains("store") || lower.contains("shop") || entities.iter().any(|e| e.name == "Product" || e.name == "Order") {
+        return SystemTemplate::StorePos;
+    }
+    if lower.contains("inventory") || lower.contains("warehouse") || entities.iter().any(|e| e.name == "WarehouseItem") {
+        return SystemTemplate::Inventory;
+    }
+    if lower.contains("finance") || lower.contains("ledger") || entities.iter().any(|e| e.name == "LedgerEntry" || e.name == "Invoice" || e.name == "Account") {
+        return SystemTemplate::FinanceLedger;
+    }
+    if lower.contains("hr") || lower.contains("employee") || entities.iter().any(|e| e.name == "Employee") {
+        return SystemTemplate::HrDirectory;
+    }
+    if entities.iter().any(|e| e.name == "Task") {
+        return SystemTemplate::TasksOps;
+    }
+    SystemTemplate::Custom
+}
+
+fn detect_numbering_mode(tokens: &[Token]) -> RecordNumberingMode {
+    for tok in tokens {
+        if let Token::Word { key, .. } = tok {
+            let stem = strip_al_key(key);
+            if matches!(stem, "كود" | "رمز" | "padded" | "code") {
+                return RecordNumberingMode::PaddedCode;
+            }
+            if matches!(stem, "سنوي" | "سنه" | "year") {
+                return RecordNumberingMode::PrefixedYear;
+            }
+        }
+    }
+    RecordNumberingMode::Sequential
+}
+
+fn detect_default_unit(tokens: &[Token], lang: Lang, template: SystemTemplate) -> String {
+    for tok in tokens {
+        if let Token::Word { key, .. } = tok {
+            let stem = strip_al_key(key);
+            if matches!(stem, "ريال" | "sar") {
+                return if lang == Lang::Ar { "ر.س" } else { "SAR" }.to_string();
+            }
+            if matches!(stem, "دولار" | "usd") {
+                return "USD".to_string();
+            }
+            if matches!(stem, "يورو" | "eur") {
+                return "EUR".to_string();
+            }
+            if matches!(stem, "درهم" | "aed") {
+                return if lang == Lang::Ar { "د.إ" } else { "AED" }.to_string();
+            }
+            if matches!(stem, "دينار" | "kwd") {
+                return if lang == Lang::Ar { "د.ك" } else { "KWD" }.to_string();
+            }
+            if matches!(stem, "جنيه" | "egp") {
+                return if lang == Lang::Ar { "ج.م" } else { "EGP" }.to_string();
+            }
+        }
+    }
+    match template {
+        SystemTemplate::StorePos | SystemTemplate::FinanceLedger | SystemTemplate::HrDirectory => {
+            if lang == Lang::Ar { "ر.س" } else { "USD" }.to_string()
+        }
+        SystemTemplate::Inventory => if lang == Lang::Ar { "قطعة" } else { "pcs" }.to_string(),
+        SystemTemplate::TasksOps => if lang == Lang::Ar { "ساعة" } else { "hrs" }.to_string(),
+        _ => String::new(),
     }
 }
 

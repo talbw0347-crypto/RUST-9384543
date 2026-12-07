@@ -104,6 +104,11 @@ fn normalize_project(spec: &mut BlueprintSpec, lang: Lang, report: &mut RepairRe
     } else if trimmed_ver != spec.project.version {
         spec.project.version = trimmed_ver;
     }
+
+    let trimmed_unit = clamp_trimmed_text(&spec.project.default_unit, 16);
+    if trimmed_unit != spec.project.default_unit {
+        spec.project.default_unit = trimmed_unit;
+    }
 }
 
 fn normalize_entities(spec: &mut BlueprintSpec, lang: Lang, report: &mut RepairReport) {
@@ -689,6 +694,24 @@ fn normalize_ui(spec: &mut BlueprintSpec, lang: Lang, report: &mut RepairReport)
     ) && norm_preset != ui.layout_preset
     {
         ui.layout_preset = norm_preset;
+    }
+
+    let norm_scale = ui.font_scale.trim().to_ascii_lowercase();
+    if norm_scale.is_empty() {
+        ui.font_scale = "medium".to_string();
+    } else if matches!(norm_scale.as_str(), "small" | "medium" | "large")
+        && norm_scale != ui.font_scale
+    {
+        ui.font_scale = norm_scale;
+    }
+
+    let norm_density = ui.density.trim().to_ascii_lowercase();
+    if norm_density.is_empty() {
+        ui.density = "comfortable".to_string();
+    } else if matches!(norm_density.as_str(), "compact" | "comfortable" | "spacious")
+        && norm_density != ui.density
+    {
+        ui.density = norm_density;
     }
 
     normalize_palette_color(&mut ui.palette.primary, "#1D4ED8", "primary", lang, report);

@@ -22,6 +22,12 @@ type WorkspaceTab = 'blueprint' | 'seeds' | 'generated' | 'preview' | 'windows_e
 export default function App() {
   const [spec, setSpec] = useState<BlueprintSpec>(() => createTemplateBlueprint('en'));
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('blueprint');
+  const [studioTheme, setStudioTheme] = useState<'light' | 'dark'>(() => {
+    return (localStorage.getItem('drs_studio_theme') as 'light' | 'dark') || 'light';
+  });
+  const [accentColor, setAccentColor] = useState<string>(() => {
+    return localStorage.getItem('drs_accent_color') || '#1d4ed8';
+  });
   const [existingWorkspaceFiles, setExistingWorkspaceFiles] = useState<Map<string, string>>(
     () => new Map(),
   );
@@ -31,6 +37,18 @@ export default function App() {
 
   const lang: StudioLang = spec.project.language ?? 'en';
   const isAr = lang === 'ar';
+
+  const toggleStudioTheme = (mode: 'light' | 'dark') => {
+    setStudioTheme(mode);
+    localStorage.setItem('drs_studio_theme', mode);
+    document.documentElement.setAttribute('data-studio-theme', mode);
+  };
+
+  const handleAccentChange = (hex: string) => {
+    setAccentColor(hex);
+    localStorage.setItem('drs_accent_color', hex);
+    document.documentElement.style.setProperty('--primary-color', hex);
+  };
 
   const { spec: normalizedSpec, report: repairReport } = useMemo(
     () => normalizeAndRepairBlueprint(spec, lang),
@@ -195,16 +213,17 @@ export default function App() {
       ];
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
-      <header className="sticky top-0 z-20 flex items-center justify-between gap-8 border-b border-slate-200 bg-white px-6 py-3.5">
+    <div className="min-h-screen bg-[var(--bg-color)] text-[var(--text-color)] transition-colors duration-200">
+      <header className="sticky top-0 z-20 flex items-center justify-between gap-6 border-b border-[var(--border-color)] bg-[var(--card-bg)] px-6 py-3.5 shadow-xs transition-colors duration-200">
         <a
           href="#top"
           onClick={(e) => {
             e.preventDefault();
             setActiveTab('blueprint');
           }}
-          className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+          className="text-base font-bold tracking-tight whitespace-nowrap shrink-0 flex items-center gap-2"
         >
+          <span className="h-3 w-3 rounded-full bg-[var(--primary-color)] inline-block"></span>
           Deterministic Rust Studio
         </a>
 
@@ -216,10 +235,10 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors ${
+                className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-all duration-200 ${
                   active
-                    ? 'border-blue-700 text-slate-900'
-                    : 'border-transparent text-slate-500 hover:text-slate-900'
+                    ? 'border-[var(--primary-color)] font-semibold text-[var(--text-color)]'
+                    : 'border-transparent text-slate-500 hover:text-[var(--text-color)]'
                 }`}
               >
                 {item.label}
@@ -228,11 +247,39 @@ export default function App() {
           })}
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-color)] px-2 py-1 text-xs">
+            <span className="text-[11px] text-slate-500 font-medium">
+              {isAr ? 'اللون:' : 'Accent:'}
+            </span>
+            {['#1d4ed8', '#0f766e', '#7c3aed', '#b91c1c', '#047857'].map((hex) => (
+              <button
+                key={hex}
+                type="button"
+                onClick={() => handleAccentChange(hex)}
+                className={`h-4 w-4 rounded-full transition-transform ${
+                  accentColor === hex ? 'scale-125 ring-2 ring-offset-1 ring-slate-400' : 'hover:scale-110'
+                }`}
+                style={{ backgroundColor: hex }}
+                title={hex}
+              />
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => toggleStudioTheme(studioTheme === 'light' ? 'dark' : 'light')}
+            className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-color)] px-2.5 py-1.5 text-xs font-medium hover:opacity-80 transition-opacity"
+            title={isAr ? 'تبديل المظهر' : 'Toggle theme'}
+          >
+            {studioTheme === 'light' ? '🌙' : '☀️'}
+          </button>
+
           <button
             type="button"
             onClick={handlePrimaryGenerate}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold text-white shadow-xs hover:opacity-90 transition-all transform active:scale-95 whitespace-nowrap shrink-0"
+            style={{ backgroundColor: 'var(--primary-color)' }}
           >
             <Play className="h-3.5 w-3.5" />
             {isAr ? 'توليد المشروع' : 'Generate Project'}
@@ -240,14 +287,14 @@ export default function App() {
         </div>
       </header>
 
-      <div className="md:hidden flex items-center gap-4 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2">
+      <div className="md:hidden flex items-center gap-4 overflow-x-auto border-b border-[var(--border-color)] bg-[var(--card-bg)] px-4 py-2">
         {navItems.map((item) => (
           <button
             key={item.id}
             type="button"
             onClick={() => setActiveTab(item.id)}
             className={`whitespace-nowrap shrink-0 text-xs font-medium py-1 ${
-              activeTab === item.id ? 'text-blue-700 underline underline-offset-4' : 'text-slate-600'
+              activeTab === item.id ? 'text-[var(--primary-color)] underline underline-offset-4 font-semibold' : 'text-slate-500'
             }`}
           >
             {item.label}
@@ -257,20 +304,20 @@ export default function App() {
 
       <div
         dir={isAr ? 'rtl' : 'ltr'}
-        className="mx-auto flex max-w-[1440px] flex-col gap-6 px-6 py-6 lg:flex-row"
+        className="mx-auto flex max-w-[1440px] flex-col gap-6 px-6 py-6 lg:flex-row animate-fade-in"
       >
         <aside className="w-full shrink-0 space-y-5 lg:w-[270px]">
-          <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+          <section className="studio-card rounded-xl border p-4 space-y-3 shadow-xs">
             <div className="flex items-center justify-between gap-2">
-              <h1 dir="ltr" className="text-sm font-semibold text-slate-900 truncate">
+              <h1 dir="ltr" className="text-sm font-semibold truncate">
                 {spec.project.name || 'unnamed_crate'}
               </h1>
-              <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5 text-[11px] font-semibold shrink-0">
+              <div className="inline-flex rounded-md border border-[var(--border-color)] bg-[var(--bg-color)] p-0.5 text-[11px] font-semibold shrink-0">
                 <button
                   type="button"
                   onClick={() => handleLanguageSwitch('en')}
                   className={`rounded px-2 py-0.5 transition-colors whitespace-nowrap ${
-                    lang === 'en' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                    lang === 'en' ? 'bg-[var(--primary-color)] text-white' : 'text-slate-500 hover:text-[var(--text-color)]'
                   }`}
                 >
                   EN
@@ -279,7 +326,7 @@ export default function App() {
                   type="button"
                   onClick={() => handleLanguageSwitch('ar')}
                   className={`rounded px-2 py-0.5 transition-colors whitespace-nowrap ${
-                    lang === 'ar' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                    lang === 'ar' ? 'bg-[var(--primary-color)] text-white' : 'text-slate-500 hover:text-[var(--text-color)]'
                   }`}
                 >
                   العربية

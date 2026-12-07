@@ -1,0 +1,41 @@
+name: Rust CI Pipeline (Deterministic Rust Studio)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-verification:
+    name: Rust Strict Quality & Regression Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./deterministic-rust-studio
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check code formatting
+        run: cargo fmt --all -- --check
+
+      - name: Cargo check all targets
+        run: cargo check --all-targets
+
+      - name: Clippy strict check (forbid unsafe & unwrap)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit & regression tests
+        run: cargo test --all-targets

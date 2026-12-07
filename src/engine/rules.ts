@@ -97,6 +97,25 @@ export function normalizeArabicSurface(raw: string): string {
   return out;
 }
 
+export function normalizeAsciiDigits(raw: string): string {
+  let out = '';
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp >= 0x0660 && cp <= 0x0669) {
+      out += String.fromCodePoint('0'.codePointAt(0)! + (cp - 0x0660));
+    } else if (cp >= 0x06f0 && cp <= 0x06f9) {
+      out += String.fromCodePoint('0'.codePointAt(0)! + (cp - 0x06f0));
+    } else if (ch === '٫') {
+      out += '.';
+    } else if (ch === '٬') {
+      continue;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 export function semanticKey(word: string): string {
   const surface = normalizeArabicSurface(word);
   let out = '';

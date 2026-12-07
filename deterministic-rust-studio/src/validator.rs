@@ -107,6 +107,20 @@ fn validate_project(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<Validatio
         );
     }
 
+    if spec.project.initial_seed_count > 50 {
+        let msg = match lang {
+            Lang::En => format!(
+                "initial_seed_count ({}) exceeds maximum supported initial rows (50)",
+                spec.project.initial_seed_count
+            ),
+            Lang::Ar => format!(
+                "عدد السجلات الأولية ({}) يتجاوز الحد الأقصى المسموح (50)",
+                spec.project.initial_seed_count
+            ),
+        };
+        push_err(issues, "E050", "project.initial_seed_count", msg);
+    }
+
     if spec.project.archetype == Archetype::WebService && spec.project.offline_only {
         push_warn(
             issues,
@@ -191,6 +205,7 @@ fn validate_red_lines(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<Validat
 
     if rules.forbid_hardcoded_secrets {
         check_secret_string(&spec.project.name, "project.name", lang, issues);
+        check_secret_string(&spec.project.default_unit, "project.default_unit", lang, issues);
         for (idx, ent) in spec.entities.iter().enumerate() {
             check_secret_string(
                 &ent.description,
@@ -720,6 +735,34 @@ fn validate_ui_layout(spec: &BlueprintSpec, lang: Lang, issues: &mut Vec<Validat
             ),
         };
         push_err(issues, "E043", "ui_layout_spec.layout_preset", msg);
+    }
+
+    if !matches!(ui.font_scale.as_str(), "small" | "medium" | "large") {
+        let msg = match lang {
+            Lang::En => format!(
+                "invalid font_scale '{}' (supported: small, medium, large)",
+                ui.font_scale
+            ),
+            Lang::Ar => format!(
+                "حجم الخط font_scale غير صالح '{}' (المدعوم: small, medium, large)",
+                ui.font_scale
+            ),
+        };
+        push_err(issues, "E051", "ui_layout_spec.font_scale", msg);
+    }
+
+    if !matches!(ui.density.as_str(), "compact" | "comfortable" | "spacious") {
+        let msg = match lang {
+            Lang::En => format!(
+                "invalid density '{}' (supported: compact, comfortable, spacious)",
+                ui.density
+            ),
+            Lang::Ar => format!(
+                "كثافة العرض density غير صالحة '{}' (المدعوم: compact, comfortable, spacious)",
+                ui.density
+            ),
+        };
+        push_err(issues, "E051", "ui_layout_spec.density", msg);
     }
 
     let palette_tokens = [

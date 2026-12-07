@@ -114,6 +114,24 @@ export function validateBlueprint(
     );
   }
 
+  if (
+    spec.project.initial_seed_count !== undefined &&
+    (!Number.isFinite(spec.project.initial_seed_count) ||
+      spec.project.initial_seed_count < 0 ||
+      spec.project.initial_seed_count > 50)
+  ) {
+    pushErr(
+      issues,
+      'E050',
+      'project.initial_seed_count',
+      tMsg(
+        lang,
+        `initial_seed_count (${spec.project.initial_seed_count}) must be between 0 and 50`,
+        `عدد السجلات الأولية (${spec.project.initial_seed_count}) يجب أن يكون بين 0 و 50`,
+      ),
+    );
+  }
+
   if (spec.project.archetype === 'web_service' && spec.project.offline_only) {
     pushWarn(
       issues,
@@ -196,6 +214,9 @@ export function validateBlueprint(
 
   if (rules.forbid_hardcoded_secrets) {
     checkSecretString(spec.project.name, 'project.name', lang, issues);
+    if (spec.project.default_unit) {
+      checkSecretString(spec.project.default_unit, 'project.default_unit', lang, issues);
+    }
     spec.entities.forEach((ent, idx) => {
       checkSecretString(ent.description, `entities[${idx}].description`, lang, issues);
       ent.fields.forEach((f, fidx) => {

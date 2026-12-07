@@ -118,6 +118,24 @@ pub fn normalize_arabic_surface(raw: &str) -> String {
     out
 }
 
+pub fn normalize_ascii_digits(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '٠'..='٩' => {
+                out.push(char::from_u32(u32::from('0') + (ch as u32 - 0x0660)).unwrap_or(ch));
+            }
+            '۰'..='۹' => {
+                out.push(char::from_u32(u32::from('0') + (ch as u32 - 0x06F0)).unwrap_or(ch));
+            }
+            '٫' => out.push('.'),
+            '٬' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub fn semantic_key(word: &str) -> String {
     let surface = normalize_arabic_surface(word);
     let mut out = String::with_capacity(surface.len());

@@ -198,6 +198,19 @@ export function normalizeAndRepairBlueprint(
     spec.project.version = trimmedVer;
   }
 
+  spec.project.system_template = spec.project.system_template ?? 'custom';
+  if (
+    spec.project.initial_seed_count === undefined ||
+    !Number.isFinite(spec.project.initial_seed_count) ||
+    spec.project.initial_seed_count < 0
+  ) {
+    spec.project.initial_seed_count = 3;
+  } else {
+    spec.project.initial_seed_count = Math.floor(spec.project.initial_seed_count);
+  }
+  spec.project.numbering_mode = spec.project.numbering_mode ?? 'sequential';
+  spec.project.default_unit = clampTrimmed(spec.project.default_unit ?? '', 16);
+
   // 2. Entities & fields normalization
   const maxInputBytes = Math.max(1, spec.red_line_rules.max_input_bytes || 1_048_576);
   const usedEntities = new Set<string>();
@@ -619,6 +632,27 @@ export function normalizeAndRepairBlueprint(
       normPreset !== ui.layout_preset
     ) {
       ui.layout_preset = normPreset;
+    }
+
+    const normScale = (ui.font_scale ?? '').trim().toLowerCase();
+    if (!normScale) {
+      ui.font_scale = 'medium';
+    } else if (['small', 'medium', 'large'].includes(normScale) && normScale !== ui.font_scale) {
+      ui.font_scale = normScale;
+    }
+
+    const normDensity = (ui.density ?? '').trim().toLowerCase();
+    if (!normDensity) {
+      ui.density = 'comfortable';
+    } else if (
+      ['compact', 'comfortable', 'spacious'].includes(normDensity) &&
+      normDensity !== ui.density
+    ) {
+      ui.density = normDensity;
+    }
+
+    if (ui.confirm_destructive === undefined) {
+      ui.confirm_destructive = true;
     }
 
     const paletteTokens: Array<[keyof typeof ui.palette, string]> = [

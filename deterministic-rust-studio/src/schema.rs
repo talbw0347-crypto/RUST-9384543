@@ -40,6 +40,60 @@ pub struct ProjectSpec {
     pub offline_only: bool,
     #[serde(default)]
     pub language: Lang,
+    #[serde(default)]
+    pub system_template: SystemTemplate,
+    #[serde(default = "default_initial_seed_count")]
+    pub initial_seed_count: usize,
+    #[serde(default)]
+    pub numbering_mode: RecordNumberingMode,
+    #[serde(default = "default_currency_unit")]
+    pub default_unit: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemTemplate {
+    #[default]
+    Custom,
+    Inventory,
+    StorePos,
+    FinanceLedger,
+    HrDirectory,
+    TasksOps,
+    Simulation,
+}
+
+impl fmt::Display for SystemTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Custom => f.write_str("custom"),
+            Self::Inventory => f.write_str("inventory"),
+            Self::StorePos => f.write_str("store_pos"),
+            Self::FinanceLedger => f.write_str("finance_ledger"),
+            Self::HrDirectory => f.write_str("hr_directory"),
+            Self::TasksOps => f.write_str("tasks_ops"),
+            Self::Simulation => f.write_str("simulation"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordNumberingMode {
+    #[default]
+    Sequential,
+    PaddedCode,
+    PrefixedYear,
+}
+
+impl fmt::Display for RecordNumberingMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sequential => f.write_str("sequential"),
+            Self::PaddedCode => f.write_str("padded_code"),
+            Self::PrefixedYear => f.write_str("prefixed_year"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +442,12 @@ pub struct UiLayoutSpec {
     pub direction: String,
     #[serde(default = "default_layout_preset")]
     pub layout_preset: String,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: String,
+    #[serde(default = "default_density")]
+    pub density: String,
+    #[serde(default = "default_true")]
+    pub confirm_destructive: bool,
     pub palette: ColorPalette,
     #[serde(default = "default_canvas_width")]
     pub canvas_width: u32,
@@ -459,6 +519,14 @@ impl BlueprintSpec {
                 architecture_style: ArchitectureStyle::Modular,
                 offline_only: true,
                 language,
+                system_template: SystemTemplate::FinanceLedger,
+                initial_seed_count: default_initial_seed_count(),
+                numbering_mode: RecordNumberingMode::Sequential,
+                default_unit: if is_ar {
+                    "ر.س".to_string()
+                } else {
+                    "USD".to_string()
+                },
             },
             red_line_rules: RedLineRules::default(),
             entities: vec![
@@ -550,8 +618,15 @@ impl BlueprintSpec {
                     "Offline Ledger Studio".to_string()
                 },
                 theme_mode: default_theme_mode(),
-                direction: default_direction(),
+                direction: if is_ar {
+                    "rtl".to_string()
+                } else {
+                    default_direction()
+                },
                 layout_preset: default_layout_preset(),
+                font_scale: default_font_scale(),
+                density: default_density(),
+                confirm_destructive: true,
                 palette: ColorPalette {
                     primary: "#1D4ED8".to_string(),
                     secondary: "#0F766E".to_string(),
@@ -599,6 +674,534 @@ impl BlueprintSpec {
             }),
             file_protection: FileProtectionSpec::default(),
         }
+    }
+
+    pub fn template_for_system(system: SystemTemplate, language: Lang) -> Self {
+        let is_ar = language == Lang::Ar;
+        let mut spec = Self::template_for_lang(language);
+        spec.project.system_template = system;
+
+        match system {
+            SystemTemplate::Custom => {
+                spec.project.name = "custom_offline_app".to_string();
+                if let Some(ref mut ui) = spec.ui_layout_spec {
+                    ui.title = if is_ar {
+                        "تطبيق إداري مخصص".to_string()
+                    } else {
+                        "Custom Workspace App".to_string()
+                    };
+                }
+            }
+            SystemTemplate::Inventory => {
+                spec.project.name = "offline_inventory_core".to_string();
+                spec.project.default_unit = if is_ar {
+                    "قطعة".to_string()
+                } else {
+                    "pcs".to_string()
+                };
+                spec.entities = vec![
+                    EntitySpec {
+                        name: "WarehouseItem".to_string(),
+                        kind: EntityKind::Struct,
+                        description: if is_ar {
+                            "عنصر مخزون محلي يتم التحقق منه بدون إنترنت".to_string()
+                        } else {
+                            "Validated inventory record tracked offline".to_string()
+                        },
+                        fields: vec![
+                            FieldSpec {
+                                name: "sku".to_string(),
+                                field_type: FieldType::String,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    min_len: Some(2),
+                                    max_len: Some(32),
+                                    non_empty: true,
+                                    range_min: None,
+                                    range_max: None,
+                                },
+                            },
+                            FieldSpec {
+                                name: "name".to_string(),
+                                field_type: FieldType::String,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    non_empty: true,
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "quantity".to_string(),
+                                field_type: FieldType::U64,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    range_min: Some(0.0),
+                                    range_max: Some(1_000_000.0),
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "notes".to_string(),
+                                field_type: FieldType::Option(Box::new(FieldType::String)),
+                                required: false,
+                                constraints: FieldConstraints {
+                                    max_len: Some(256),
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                        ],
+                        variants: Vec::new(),
+                    },
+                    EntitySpec {
+                        name: "ItemCondition".to_string(),
+                        kind: EntityKind::Enum,
+                        description: if is_ar {
+                            "حالة الصنف في المستودع".to_string()
+                        } else {
+                            "Warehouse item condition".to_string()
+                        },
+                        fields: Vec::new(),
+                        variants: vec![
+                            "Available".to_string(),
+                            "Inspected".to_string(),
+                            "Quarantined".to_string(),
+                        ],
+                    },
+                ];
+                spec.operations = vec![OperationSpec {
+                    name: "register_item".to_string(),
+                    description: if is_ar {
+                        "التحقق من الصنف وتسجيله في المستودع".to_string()
+                    } else {
+                        "Validate and register warehouse item".to_string()
+                    },
+                    input_entity: Some("WarehouseItem".to_string()),
+                    params: vec![ParamSpec {
+                        name: "operator_code".to_string(),
+                        param_type: FieldType::String,
+                    }],
+                    output_type: "String".to_string(),
+                    error_variant: "InventoryValidation".to_string(),
+                    preconditions: vec!["sku is non-empty".to_string()],
+                    postconditions: vec!["returns registration identifier".to_string()],
+                }];
+                spec.relations.clear();
+                if let Some(ref mut ui) = spec.ui_layout_spec {
+                    ui.title = if is_ar {
+                        "نظام إدارة المخزون والمستودع".to_string()
+                    } else {
+                        "Offline Inventory System".to_string()
+                    };
+                }
+            }
+            SystemTemplate::StorePos => {
+                spec.project.name = "offline_store_pos".to_string();
+                spec.project.numbering_mode = RecordNumberingMode::PaddedCode;
+                spec.project.default_unit = if is_ar {
+                    "ر.س".to_string()
+                } else {
+                    "USD".to_string()
+                };
+                spec.entities = vec![
+                    EntitySpec {
+                        name: "Product".to_string(),
+                        kind: EntityKind::Struct,
+                        description: if is_ar {
+                            "بيانات المنتج والكمية المتاحة في المتجر".to_string()
+                        } else {
+                            "Store product catalog record".to_string()
+                        },
+                        fields: vec![
+                            FieldSpec {
+                                name: "name".to_string(),
+                                field_type: FieldType::String,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    non_empty: true,
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "price".to_string(),
+                                field_type: FieldType::F64,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    range_min: Some(0.0),
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "stock".to_string(),
+                                field_type: FieldType::U64,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    range_min: Some(0.0),
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                        ],
+                        variants: Vec::new(),
+                    },
+                    EntitySpec {
+                        name: "Order".to_string(),
+                        kind: EntityKind::Struct,
+                        description: if is_ar {
+                            "طلب بيع مرتبط بالمنتج ويخصم من المخزون تلقائياً".to_string()
+                        } else {
+                            "Sales order linked to product stock".to_string()
+                        },
+                        fields: vec![
+                            FieldSpec {
+                                name: "product_name".to_string(),
+                                field_type: FieldType::String,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    non_empty: true,
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "quantity".to_string(),
+                                field_type: FieldType::U64,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    range_min: Some(1.0),
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "customer_name".to_string(),
+                                field_type: FieldType::String,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    non_empty: true,
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                        ],
+                        variants: Vec::new(),
+                    },
+                ];
+                spec.operations = vec![OperationSpec {
+                    name: "create_order".to_string(),
+                    description: if is_ar {
+                        "إنشاء طلب بيع والتحقق من توفر الكمية".to_string()
+                    } else {
+                        "Validate and create store order".to_string()
+                    },
+                    input_entity: Some("Order".to_string()),
+                    params: Vec::new(),
+                    output_type: "Order".to_string(),
+                    error_variant: "OrderValidation".to_string(),
+                    preconditions: vec!["product stock is sufficient".to_string()],
+                    postconditions: vec!["decrements product stock".to_string()],
+                }];
+                spec.relations = vec![RelationSpec {
+                    name: "order_product_ref".to_string(),
+                    source_entity: "Order".to_string(),
+                    source_field: "product_name".to_string(),
+                    target_entity: "Product".to_string(),
+                    target_field: "name".to_string(),
+                    on_delete: DeletePolicy::Restrict,
+                    effect: RelationEffectKind::DecrementTarget,
+                    source_delta_field: Some("quantity".to_string()),
+                    target_value_field: Some("stock".to_string()),
+                }];
+                if let Some(ref mut ui) = spec.ui_layout_spec {
+                    ui.title = if is_ar {
+                        "نظام المتجر ونقاط البيع".to_string()
+                    } else {
+                        "Store & POS Manager".to_string()
+                    };
+                }
+            }
+            SystemTemplate::FinanceLedger => {
+                // Uses the ledger baseline cleanly
+                spec.project.numbering_mode = RecordNumberingMode::PrefixedYear;
+            }
+            SystemTemplate::HrDirectory => {
+                spec.project.name = "offline_hr_directory".to_string();
+                spec.project.default_unit = if is_ar {
+                    "ر.س".to_string()
+                } else {
+                    "USD".to_string()
+                };
+                spec.entities = vec![
+                    EntitySpec {
+                        name: "Employee".to_string(),
+                        kind: EntityKind::Struct,
+                        description: if is_ar {
+                            "ملف الموظف والراتب والقسم".to_string()
+                        } else {
+                            "Employee directory record".to_string()
+                        },
+                        fields: vec![
+                            FieldSpec {
+                                name: "name".to_string(),
+                                field_type: FieldType::String,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    non_empty: true,
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "department".to_string(),
+                                field_type: FieldType::String,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    non_empty: true,
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "salary".to_string(),
+                                field_type: FieldType::F64,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    range_min: Some(0.0),
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "active".to_string(),
+                                field_type: FieldType::Bool,
+                                required: true,
+                                constraints: FieldConstraints::default(),
+                            },
+                        ],
+                        variants: Vec::new(),
+                    },
+                    EntitySpec {
+                        name: "Department".to_string(),
+                        kind: EntityKind::Struct,
+                        description: if is_ar {
+                            "إدارة الأقسام والميزانيات".to_string()
+                        } else {
+                            "Organization department".to_string()
+                        },
+                        fields: vec![
+                            FieldSpec {
+                                name: "name".to_string(),
+                                field_type: FieldType::String,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    non_empty: true,
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "budget".to_string(),
+                                field_type: FieldType::F64,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    range_min: Some(0.0),
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                        ],
+                        variants: Vec::new(),
+                    },
+                ];
+                spec.operations = vec![OperationSpec {
+                    name: "register_employee".to_string(),
+                    description: if is_ar {
+                        "إضافة موظف والتحقق من بياناته".to_string()
+                    } else {
+                        "Validate and register employee".to_string()
+                    },
+                    input_entity: Some("Employee".to_string()),
+                    params: Vec::new(),
+                    output_type: "Employee".to_string(),
+                    error_variant: "HrValidation".to_string(),
+                    preconditions: vec!["name is non-empty".to_string()],
+                    postconditions: vec!["employee saved locally".to_string()],
+                }];
+                spec.relations = vec![RelationSpec {
+                    name: "employee_department_ref".to_string(),
+                    source_entity: "Employee".to_string(),
+                    source_field: "department".to_string(),
+                    target_entity: "Department".to_string(),
+                    target_field: "name".to_string(),
+                    on_delete: DeletePolicy::Restrict,
+                    effect: RelationEffectKind::ReferenceOnly,
+                    source_delta_field: None,
+                    target_value_field: None,
+                }];
+                if let Some(ref mut ui) = spec.ui_layout_spec {
+                    ui.title = if is_ar {
+                        "نظام الموارد البشرية والموظفين".to_string()
+                    } else {
+                        "HR & Employee Directory".to_string()
+                    };
+                }
+            }
+            SystemTemplate::TasksOps => {
+                spec.project.name = "offline_tasks_board".to_string();
+                spec.project.default_unit = if is_ar {
+                    "ساعة".to_string()
+                } else {
+                    "hrs".to_string()
+                };
+                spec.entities = vec![
+                    EntitySpec {
+                        name: "Task".to_string(),
+                        kind: EntityKind::Struct,
+                        description: if is_ar {
+                            "مهمة عمل وحالتها ومدتها".to_string()
+                        } else {
+                            "Tracked operational task".to_string()
+                        },
+                        fields: vec![
+                            FieldSpec {
+                                name: "title".to_string(),
+                                field_type: FieldType::String,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    non_empty: true,
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "priority".to_string(),
+                                field_type: FieldType::U64,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    range_min: Some(1.0),
+                                    range_max: Some(5.0),
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "estimated_hours".to_string(),
+                                field_type: FieldType::F64,
+                                required: true,
+                                constraints: FieldConstraints {
+                                    range_min: Some(0.0),
+                                    ..FieldConstraints::default()
+                                },
+                            },
+                            FieldSpec {
+                                name: "completed".to_string(),
+                                field_type: FieldType::Bool,
+                                required: true,
+                                constraints: FieldConstraints::default(),
+                            },
+                        ],
+                        variants: Vec::new(),
+                    },
+                    EntitySpec {
+                        name: "TaskStatus".to_string(),
+                        kind: EntityKind::Enum,
+                        description: if is_ar {
+                            "حالة تنفيذ المهمة".to_string()
+                        } else {
+                            "Task execution status".to_string()
+                        },
+                        fields: Vec::new(),
+                        variants: vec![
+                            "Todo".to_string(),
+                            "InProgress".to_string(),
+                            "Done".to_string(),
+                        ],
+                    },
+                ];
+                spec.operations = vec![OperationSpec {
+                    name: "create_task".to_string(),
+                    description: if is_ar {
+                        "إضافة مهمة جديدة والتحقق من أولويتها".to_string()
+                    } else {
+                        "Create and validate task".to_string()
+                    },
+                    input_entity: Some("Task".to_string()),
+                    params: Vec::new(),
+                    output_type: "Task".to_string(),
+                    error_variant: "TaskValidation".to_string(),
+                    preconditions: vec!["title is non-empty".to_string()],
+                    postconditions: vec!["task added offline".to_string()],
+                }];
+                spec.relations.clear();
+                if let Some(ref mut ui) = spec.ui_layout_spec {
+                    ui.title = if is_ar {
+                        "لوحة المهام والمتابعة".to_string()
+                    } else {
+                        "Tasks & Operations Board".to_string()
+                    };
+                    ui.layout_preset = "card_grid".to_string();
+                }
+            }
+            SystemTemplate::Simulation => {
+                spec.project.name = "offline_simulation_core".to_string();
+                spec.project.archetype = Archetype::SimulationCore;
+                spec.project.default_unit = if is_ar {
+                    "وحدة".to_string()
+                } else {
+                    "unit".to_string()
+                };
+                spec.entities = vec![EntitySpec {
+                    name: "Particle".to_string(),
+                    kind: EntityKind::Struct,
+                    description: if is_ar {
+                        "عنصر محاكاة رقمية بخصائص الكتلة والسرعة".to_string()
+                    } else {
+                        "Deterministic simulation particle".to_string()
+                    },
+                    fields: vec![
+                        FieldSpec {
+                            name: "name".to_string(),
+                            field_type: FieldType::String,
+                            required: true,
+                            constraints: FieldConstraints {
+                                non_empty: true,
+                                ..FieldConstraints::default()
+                            },
+                        },
+                        FieldSpec {
+                            name: "mass".to_string(),
+                            field_type: FieldType::F64,
+                            required: true,
+                            constraints: FieldConstraints {
+                                range_min: Some(0.0),
+                                ..FieldConstraints::default()
+                            },
+                        },
+                        FieldSpec {
+                            name: "velocity".to_string(),
+                            field_type: FieldType::F64,
+                            required: true,
+                            constraints: FieldConstraints::default(),
+                        },
+                    ],
+                    variants: Vec::new(),
+                }];
+                spec.operations = vec![OperationSpec {
+                    name: "step_particle".to_string(),
+                    description: if is_ar {
+                        "حساب خطوة المحاكاة الحتمية".to_string()
+                    } else {
+                        "Step deterministic particle metric".to_string()
+                    },
+                    input_entity: Some("Particle".to_string()),
+                    params: vec![ParamSpec {
+                        name: "delta_time".to_string(),
+                        param_type: FieldType::F64,
+                    }],
+                    output_type: "f64".to_string(),
+                    error_variant: "SimulationError".to_string(),
+                    preconditions: vec!["delta_time is finite".to_string()],
+                    postconditions: vec!["returns finite energy metric".to_string()],
+                }];
+                spec.relations.clear();
+                if let Some(ref mut ui) = spec.ui_layout_spec {
+                    ui.title = if is_ar {
+                        "مختبر المحاكاة الحتمية".to_string()
+                    } else {
+                        "Deterministic Simulation Lab".to_string()
+                    };
+                }
+            }
+        }
+        spec
     }
 }
 
@@ -719,4 +1322,20 @@ fn default_user_end() -> String {
 
 fn default_target_field() -> String {
     "name".to_string()
+}
+
+fn default_initial_seed_count() -> usize {
+    3
+}
+
+fn default_currency_unit() -> String {
+    String::new()
+}
+
+fn default_font_scale() -> String {
+    "medium".to_string()
+}
+
+fn default_density() -> String {
+    "comfortable".to_string()
 }
